@@ -7,6 +7,7 @@
 """CareerGuard AI — Pipecat Gemini Live Voice Agent."""
 
 import os
+from pathlib import Path
 import sys
 
 from dotenv import load_dotenv
@@ -38,7 +39,8 @@ from pipecat.workers.runner import WorkerRunner
 
 from auth import configure_runner_security, validate_voice_startup_env
 
-load_dotenv(override=False)
+LOCAL_ENV_PATH = Path(__file__).resolve().with_name(".env")
+load_dotenv(dotenv_path=LOCAL_ENV_PATH, override=False)
 
 # We use lambdas to defer transport parameter creation until the transport
 # type is selected at runtime.

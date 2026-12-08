@@ -108,8 +108,11 @@ class VoiceServiceSecurityTests(unittest.TestCase):
         self.assertIn("/health", paths)
 
     def test_bot_gemini_cli_exits_nonzero_without_required_env(self) -> None:
-        env = {k: v for k, v in os.environ.items() if k not in {"GOOGLE_API_KEY", "VOICE_SERVICE_AUTH_TOKEN", "VOICE_ALLOW_UNAUTHENTICATED"}}
+        env = dict(os.environ)
         env["ENVIRONMENT"] = "production"
+        env["GOOGLE_API_KEY"] = ""
+        env["VOICE_SERVICE_AUTH_TOKEN"] = ""
+        env["VOICE_ALLOW_UNAUTHENTICATED"] = "false"
         proc = subprocess.run(
             [sys.executable, "bot-gemini.py"],
             cwd=os.path.dirname(__file__),
@@ -120,6 +123,17 @@ class VoiceServiceSecurityTests(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("GOOGLE_API_KEY", proc.stdout + proc.stderr)
+
+    def test_bot_gemini_resolves_local_dotenv_next_to_script(self) -> None:
+        from pathlib import Path
+        import importlib.util
+
+        bot_path = Path(__file__).resolve().with_name("bot-gemini.py")
+        spec = importlib.util.spec_from_file_location("bot_gemini_env_check", bot_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.LOCAL_ENV_PATH, bot_path.with_name(".env"))
+        self.assertTrue(callable(module.bot))
 
 
 if __name__ == "__main__":

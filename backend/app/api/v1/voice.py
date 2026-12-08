@@ -115,15 +115,11 @@ async def start_voice_session(
     return data
 
 
-@router.api_route(
-    "/sessions/{session_id}/api/offer",
-    methods=["POST", "PATCH"],
-)
-async def voice_signaling(
+async def _proxy_voice_signaling(
     session_id: str,
     request: Request,
-    current_user: AuthenticatedUser = Depends(get_current_user),
-):
+    current_user: AuthenticatedUser,
+) -> Response:
     sessions = getattr(request.app.state, "pipecat_sessions", {})
 
     if sessions.get(session_id) != str(current_user.id):
@@ -157,3 +153,34 @@ async def voice_signaling(
             status_code=502,
             detail="Voice service is unavailable.",
         )
+
+
+@router.post("/sessions/{session_id}/api/offer")
+async def create_voice_offer(
+    session_id: str,
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
+    return await _proxy_voice_signaling(session_id, request, current_user)
+
+
+@router.patch("/sessions/{session_id}/api/offer")
+async def patch_voice_ice_candidates(
+    session_id: str,
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
+    return await _proxy_voice_signaling(session_id, request, current_user)
+
+
+@router.delete("/sessions/{session_id}", status_code=204)
+async def terminate_voice_session(
+    session_id: str,
+    request: Request,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
+    sessions = getattr(request.app.state, "pipecat_sessions", {})
+    if sessions.get(session_id) != str(current_user.id):
+        raise HTTPException(status_code=404, detail="Voice session not found.")
+    sessions.pop(session_id, None)
+    return Response(status_code=204)

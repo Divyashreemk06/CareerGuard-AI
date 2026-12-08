@@ -1,8 +1,9 @@
 import { supabase } from './supabase'
 
 // Base URL of the FastAPI backend (API_CONTRACT.md §1).
+// Use 127.0.0.1 in local dev to avoid Windows IPv6 [::1] resolution conflicts.
 export const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api/v1'
+  import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api/v1'
 
 // Error thrown for every non-2xx response. Mirrors the contract's error format (§1.2):
 // { error: { code, message, details? } }

@@ -223,6 +223,15 @@ def test_voice_start_and_signaling_preserve_auth_isolation_urls_and_no_supabase_
         )
         assert patch_ice.status_code == 200
 
+        # User B cannot terminate User A's session; User A can terminate cleanly
+        active["user"] = _auth_user(user_b, "b@example.edu")
+        assert client.delete("/api/v1/voice/sessions/sess-abc-123").status_code == 404
+        assert "sess-abc-123" in app.state.pipecat_sessions
+
+        active["user"] = _auth_user(user_a, "a@example.edu")
+        assert client.delete("/api/v1/voice/sessions/sess-abc-123").status_code == 204
+        assert "sess-abc-123" not in app.state.pipecat_sessions
+
     assert [req["url"] for req in captured_requests] == [
         "http://127.0.0.1:7860/start",
         "http://127.0.0.1:7860/sessions/sess-abc-123/api/offer",

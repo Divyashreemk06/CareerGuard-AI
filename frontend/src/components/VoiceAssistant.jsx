@@ -116,6 +116,9 @@ export default function VoiceAssistant() {
   const launcherRef = useRef(null)
   const botAudioRef = useRef(null)
   const clientRef = useRef(null)
+  const sessionIdRef = useRef(null)
+  const accessTokenRef = useRef(accessToken)
+  accessTokenRef.current = accessToken
   const attemptRef = useRef(0)
   const mountedRef = useRef(true)
   const statusRef = useRef('idle')
@@ -152,10 +155,24 @@ export default function VoiceAssistant() {
     }
   }, [])
 
+  const releaseBackendSession = useCallback((sessionId, token) => {
+    if (!sessionId || !token || typeof fetch !== 'function') return
+    const base = API_BASE_URL.replace(/\/+$/, '')
+    void Promise.resolve(
+      fetch(`${base}/voice/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+        keepalive: true,
+      }),
+    ).catch(() => {})
+  }, [])
+
   const teardownClient = useCallback(async () => {
     attemptRef.current += 1
     const active = clientRef.current
+    const activeSessionId = sessionIdRef.current
     clientRef.current = null
+    sessionIdRef.current = null
     clearAudioElement()
     if (active) {
       try {
@@ -164,7 +181,8 @@ export default function VoiceAssistant() {
         // Ignore teardown errors when closing transport.
       }
     }
-  }, [clearAudioElement])
+    releaseBackendSession(activeSessionId, accessTokenRef.current)
+  }, [clearAudioElement, releaseBackendSession])
 
   // Disconnect cleanly on unmount.
   useEffect(() => {
@@ -335,8 +353,15 @@ export default function VoiceAssistant() {
       }
 
       const startResponse = await client.startBot(startBotParams)
+      const resolvedSessionId =
+        startResponse?.sessionId || startResponse?.session_id || null
+      if (resolvedSessionId) {
+        sessionIdRef.current = resolvedSessionId
+      }
       if (!isCurrentAttempt()) {
+        sessionIdRef.current = null
         await client.disconnect().catch(() => {})
+        releaseBackendSession(resolvedSessionId, accessToken)
         return
       }
 
@@ -361,10 +386,13 @@ export default function VoiceAssistant() {
         setMicMuted(!client.isMicEnabled)
       }
     } catch (err) {
+      const failedSessionId = sessionIdRef.current
+      sessionIdRef.current = null
       if (clientRef.current === client) {
         clientRef.current = null
       }
       await client?.disconnect().catch(() => {})
+      releaseBackendSession(failedSessionId, accessToken)
       clearAudioElement()
       if (isCurrentAttempt()) {
         setError(formatVoiceError(err))

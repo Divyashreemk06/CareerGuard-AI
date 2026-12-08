@@ -61,6 +61,7 @@ describe('VoiceAssistant', () => {
       client.options?.callbacks?.onConnected?.()
       return {}
     }
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 204 })))
     useAuth.mockReturnValue({
       session: { access_token: 'supabase-jwt-token' },
     })
@@ -68,6 +69,7 @@ describe('VoiceAssistant', () => {
 
   afterEach(() => {
     vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
   })
 
   it('starts minimized, opens panel on click, and requires a valid access token', async () => {
@@ -137,6 +139,13 @@ describe('VoiceAssistant', () => {
       client.options.callbacks.onConnected()
       resolveConnect({})
     })
+    expect(client.connect).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: 'sess-123',
+        iceConfig: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] },
+      }),
+    )
+    expect(transport.iceServers).toEqual([{ urls: 'stun:stun.l.google.com:19302' }])
 
     expect(screen.getByText('Connected')).toBeInTheDocument()
     expect(screen.getByText('Listening')).toBeInTheDocument()
@@ -162,10 +171,17 @@ describe('VoiceAssistant', () => {
     expect(client.enableMic).toHaveBeenCalledWith(true)
     expect(screen.getByText('Unmuted')).toBeInTheDocument()
 
-    // Disconnect cleanly -> Disconnected state
+    // Disconnect cleanly -> Disconnected state & terminates backend session mapping
     await user.click(screen.getByRole('button', { name: /end conversation/i }))
     await waitFor(() => {
       expect(client.disconnect).toHaveBeenCalledTimes(1)
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        `${API_BASE_URL.replace(/\/+$/, '')}/voice/sessions/sess-123`,
+        expect.objectContaining({
+          method: 'DELETE',
+          headers: { Authorization: 'Bearer supabase-jwt-token' },
+        }),
+      )
     })
     expect(screen.getByText('Disconnected')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /start conversation/i })).toBeInTheDocument()
@@ -199,6 +215,16 @@ describe('VoiceAssistant', () => {
 
     await user.click(screen.getByRole('button', { name: /retry connection/i }))
     expect(await screen.findByRole('alert')).toHaveTextContent(/gemini authentication failed/i)
+    expect(screen.getByText('Connection failed')).toBeInTheDocument()
+
+    // Simulate 502 Voice service unavailable error
+    const unavailableErr = new Error('Voice service is unavailable.')
+    unavailableErr.status = 502
+    nextStartBotImpl = async () => {
+      throw unavailableErr
+    }
+    await user.click(screen.getByRole('button', { name: /retry connection/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/voice service is unavailable/i)
     expect(screen.getByText('Connection failed')).toBeInTheDocument()
   })
 
