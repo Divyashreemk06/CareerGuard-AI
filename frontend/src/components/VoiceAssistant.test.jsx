@@ -1,0 +1,267 @@
+import { act, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useAuth } from '../hooks/useAuth'
+import { API_BASE_URL } from '../services/api'
+import VoiceAssistant from './VoiceAssistant'
+
+const mockTransportInstances = []
+const mockClientInstances = []
+
+let nextStartBotImpl = async () => ({
+  sessionId: 'sess-123',
+  iceConfig: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] },
+})
+let nextConnectImpl = async (client) => {
+  client.connected = true
+  client.options?.callbacks?.onConnected?.()
+  return {}
+}
+
+vi.mock('@pipecat-ai/small-webrtc-transport', () => ({
+  SmallWebRTCTransport: vi.fn().mockImplementation(function MockTransport(opts) {
+    this.opts = opts
+    this.iceServers = []
+    mockTransportInstances.push(this)
+  }),
+}))
+
+vi.mock('@pipecat-ai/client-js', () => ({
+  PipecatClient: vi.fn().mockImplementation(function MockClient(options) {
+    this.options = options
+    this.connected = false
+    this.isMicEnabled = true
+    this.startBot = vi.fn((...args) => nextStartBotImpl(...args))
+    this.connect = vi.fn((...args) => nextConnectImpl(this, ...args))
+    this.disconnect = vi.fn(async () => {
+      this.connected = false
+    })
+    this.enableMic = vi.fn((enabled) => {
+      this.isMicEnabled = enabled
+    })
+    mockClientInstances.push(this)
+  }),
+}))
+
+vi.mock('../hooks/useAuth', () => ({
+  useAuth: vi.fn(),
+}))
+
+describe('VoiceAssistant', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockTransportInstances.length = 0
+    mockClientInstances.length = 0
+    nextStartBotImpl = async () => ({
+      sessionId: 'sess-123',
+      iceConfig: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] },
+    })
+    nextConnectImpl = async (client) => {
+      client.connected = true
+      client.options?.callbacks?.onConnected?.()
+      return {}
+    }
+    useAuth.mockReturnValue({
+      session: { access_token: 'supabase-jwt-token' },
+    })
+  })
+
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
+  it('starts minimized, opens panel on click, and requires a valid access token', async () => {
+    const user = userEvent.setup()
+    useAuth.mockReturnValue({ session: null })
+
+    render(<VoiceAssistant />)
+
+    const launcher = screen.getByRole('button', { name: /open voice assistant/i })
+    expect(launcher).toHaveAttribute('aria-expanded', 'false')
+
+    await user.click(launcher)
+    expect(screen.getByRole('region', { name: /careerguard voice assistant/i })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /start conversation/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/sign in to start/i)
+    expect(screen.getByText('Connection failed')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /retry connection/i })).toBeInTheDocument()
+    expect(mockClientInstances).toHaveLength(0)
+
+    await user.keyboard('{Escape}')
+    expect(
+      screen.queryByRole('region', { name: /careerguard voice assistant/i }),
+    ).not.toBeInTheDocument()
+  })
+
+  it('shows Connecting until WebRTC connects, then Connected/Listening/Speaking/Muted/Disconnected', async () => {
+    const user = userEvent.setup()
+    let resolveConnect
+    nextConnectImpl = () =>
+      new Promise((resolve) => {
+        resolveConnect = resolve
+      })
+
+    render(<VoiceAssistant />)
+
+    await user.click(screen.getByRole('button', { name: /open voice assistant/i }))
+    await user.click(screen.getByRole('button', { name: /start conversation/i }))
+
+    await waitFor(() => {
+      expect(mockClientInstances).toHaveLength(1)
+    })
+    const client = mockClientInstances[0]
+    const transport = mockTransportInstances[0]
+
+    expect(client.options.transport).toBe(transport)
+    expect(client.options.enableMic).toBe(true)
+    expect(client.options.enableCam).toBe(false)
+
+    // Still connecting — must NOT display fake Connected state yet
+    expect(screen.getByText('Connecting')).toBeInTheDocument()
+    expect(screen.queryByText('Connected')).not.toBeInTheDocument()
+
+    const startArgs = client.startBot.mock.calls[0][0]
+    expect(startArgs.endpoint).toBe(`${API_BASE_URL.replace(/\/+$/, '')}/voice/start`)
+    expect(startArgs.headers).toBeInstanceOf(Headers)
+    expect(startArgs.headers.get('Authorization')).toBe('Bearer supabase-jwt-token')
+    expect(startArgs.headers.get('Content-Type')).toBe('application/json')
+    expect(startArgs.requestData).toEqual({
+      transport: 'webrtc',
+      enableDefaultIceServers: true,
+    })
+
+    // Complete WebRTC connection via SDK callback
+    await act(async () => {
+      client.connected = true
+      client.options.callbacks.onConnected()
+      resolveConnect({})
+    })
+
+    expect(screen.getByText('Connected')).toBeInTheDocument()
+    expect(screen.getByText('Listening')).toBeInTheDocument()
+    expect(screen.getByText('Unmuted')).toBeInTheDocument()
+
+    // Bot starts and stops speaking
+    await act(async () => {
+      client.options.callbacks.onBotStartedSpeaking()
+    })
+    expect(screen.getByText('Assistant speaking')).toBeInTheDocument()
+
+    await act(async () => {
+      client.options.callbacks.onBotStoppedSpeaking()
+    })
+    expect(screen.getByText('Listening')).toBeInTheDocument()
+
+    // Toggle mic mute/unmute
+    await user.click(screen.getByRole('button', { name: /mute microphone/i }))
+    expect(client.enableMic).toHaveBeenCalledWith(false)
+    expect(screen.getByText('Muted')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /unmute microphone/i }))
+    expect(client.enableMic).toHaveBeenCalledWith(true)
+    expect(screen.getByText('Unmuted')).toBeInTheDocument()
+
+    // Disconnect cleanly -> Disconnected state
+    await user.click(screen.getByRole('button', { name: /end conversation/i }))
+    await waitFor(() => {
+      expect(client.disconnect).toHaveBeenCalledTimes(1)
+    })
+    expect(screen.getByText('Disconnected')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /start conversation/i })).toBeInTheDocument()
+  })
+
+  it('shows friendly microphone error and Gemini auth guidance with Retry connection', async () => {
+    const user = userEvent.setup()
+    const deniedErr = new Error('Permission denied')
+    deniedErr.name = 'NotAllowedError'
+    nextStartBotImpl = async () => {
+      throw deniedErr
+    }
+
+    render(<VoiceAssistant />)
+    await user.click(screen.getByRole('button', { name: /open voice assistant/i }))
+    await user.click(screen.getByRole('button', { name: /start conversation/i }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/microphone permission was denied/i)
+    expect(screen.getByText('Connection failed')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(mockClientInstances[0].disconnect).toHaveBeenCalledTimes(1)
+    })
+
+    // Retry triggers new attempt; simulate Gemini API key failure
+    nextStartBotImpl = async () => ({ sessionId: 'sess-retry' })
+    nextConnectImpl = async (client) => {
+      client.connected = true
+      client.options.callbacks.onConnected()
+      client.options.callbacks.onError({ data: { message: 'API_KEY_INVALID for Gemini' } })
+    }
+
+    await user.click(screen.getByRole('button', { name: /retry connection/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/gemini authentication failed/i)
+    expect(screen.getByText('Connection failed')).toBeInTheDocument()
+  })
+
+  it('prevents duplicate sessions when connecting and disconnects on logout or unmount', async () => {
+    const user = userEvent.setup()
+    let resolveStart
+    nextStartBotImpl = () =>
+      new Promise((resolve) => {
+        resolveStart = resolve
+      })
+
+    const { rerender, unmount } = render(<VoiceAssistant />)
+    await user.click(screen.getByRole('button', { name: /open voice assistant/i }))
+    await user.click(screen.getByRole('button', { name: /start conversation/i }))
+
+    expect(screen.queryByRole('button', { name: /start conversation/i })).not.toBeInTheDocument()
+    expect(screen.getByText('Connecting')).toBeInTheDocument()
+    expect(mockClientInstances).toHaveLength(1)
+
+    await act(async () => {
+      resolveStart({ sessionId: 'sess-live' })
+    })
+    expect(await screen.findByText('Connected')).toBeInTheDocument()
+
+    // Simulate logout -> session cleared -> disconnects active client automatically
+    useAuth.mockReturnValue({ session: null })
+    rerender(<VoiceAssistant />)
+
+    await waitFor(() => {
+      expect(mockClientInstances[0].disconnect).toHaveBeenCalledTimes(1)
+    })
+    expect(screen.getByText('Disconnected')).toBeInTheDocument()
+
+    // Reconnect and verify unmount cleanup
+    useAuth.mockReturnValue({ session: { access_token: 'token-2' } })
+    nextStartBotImpl = async () => ({ sessionId: 'sess-2' })
+    rerender(<VoiceAssistant />)
+    await user.click(screen.getByRole('button', { name: /start conversation/i }))
+    expect(await screen.findByText('Connected')).toBeInTheDocument()
+
+    unmount()
+    expect(mockClientInstances[1].disconnect).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses VITE_API_BASE_URL for production cross-origin voice requests', async () => {
+    const user = userEvent.setup()
+    vi.stubEnv('VITE_API_BASE_URL', 'https://api.careerguard.example/api/v1/')
+    vi.resetModules()
+
+    const { useAuth: reloadedUseAuth } = await import('../hooks/useAuth')
+    reloadedUseAuth.mockReturnValue({
+      session: { access_token: 'prod-jwt-token' },
+    })
+    const { default: ReloadedVoiceAssistant } = await import('./VoiceAssistant')
+
+    render(<ReloadedVoiceAssistant />)
+    await user.click(screen.getByRole('button', { name: /open voice assistant/i }))
+    await user.click(screen.getByRole('button', { name: /start conversation/i }))
+
+    await waitFor(() => {
+      expect(mockClientInstances).toHaveLength(1)
+    })
+    const startArgs = mockClientInstances[0].startBot.mock.calls[0][0]
+    expect(startArgs.endpoint).toBe('https://api.careerguard.example/api/v1/voice/start')
+  })
+})

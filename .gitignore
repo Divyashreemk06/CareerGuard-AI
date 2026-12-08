@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+!**/.env.example
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+.env.local
+npm-debug.log*
+
+# Secrets / Keys
+*.pem
+*.key
+*.p12
+
+# ML artifacts & raw datasets
+ml_models/*
+!ml_models/.gitkeep
+!ml_models/model_metadata.json
+!ml_models/final_svm_model.pkl
+!ml_models/decision_threshold.pkl
+*.csv
+*.ipynb_checkpoints
+
+# Databases
+*.db
+*.sqlite3
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local upstream Pipecat examples clone (uses voice-service/ for deployment)
+voice-assistant/examples/

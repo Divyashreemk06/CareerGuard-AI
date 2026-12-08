@@ -1,0 +1,15 @@
+# Secrets and local files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Local environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+test_*.py

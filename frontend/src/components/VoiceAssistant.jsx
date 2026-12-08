@@ -1,0 +1,570 @@
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { PipecatClient } from '@pipecat-ai/client-js'
+import { SmallWebRTCTransport } from '@pipecat-ai/small-webrtc-transport'
+import { Mic, MicOff, Phone, PhoneOff, RotateCcw, Volume2, X } from 'lucide-react'
+import { useAuth } from '../hooks/useAuth'
+import { API_BASE_URL } from '../services/api'
+import Alert from './Alert'
+import Spinner from './Spinner'
+
+const VOICE_START_ENDPOINT = `${API_BASE_URL.replace(/\/+$/, '')}/voice/start`
+
+function formatVoiceError(err) {
+  if (!err) return 'Unable to start the voice conversation.'
+
+  const statusCode = typeof err === 'object' ? err.status : undefined
+  const name = typeof err === 'object' ? err.name || err.type || '' : ''
+  const rawMessage =
+    typeof err === 'string'
+      ? err
+      : err?.message || err?.data?.message || err?.info || err?.detail || ''
+  const lower = `${name} ${rawMessage}`.toLowerCase()
+
+  if (
+    name === 'NotAllowedError' ||
+    name === 'PermissionDeniedError' ||
+    lower.includes('permission') ||
+    lower.includes('notallowed') ||
+    lower.includes('denied')
+  ) {
+    return 'Microphone permission was denied. Allow microphone access in your browser and try again.'
+  }
+
+  if (
+    name === 'NotFoundError' ||
+    name === 'DevicesNotFoundError' ||
+    lower.includes('no microphone') ||
+    lower.includes('requested device not found')
+  ) {
+    return 'No microphone was found. Connect a microphone and try again.'
+  }
+
+  if (
+    lower.includes('api_key') ||
+    lower.includes('api key') ||
+    lower.includes('gemini') ||
+    lower.includes('1008') ||
+    lower.includes('policy violation') ||
+    lower.includes('permission_denied')
+  ) {
+    return 'Gemini authentication failed. Verify that the Gemini API key is configured on the voice service.'
+  }
+
+  if (statusCode === 401 || lower.includes('401') || lower.includes('unauthenticated') || lower.includes('unauthorized')) {
+    return 'Your session has expired or could not be authenticated. Sign in again to use the voice assistant.'
+  }
+
+  if (statusCode === 502 || lower.includes('502') || lower.includes('bad gateway') || lower.includes('unavailable')) {
+    return 'Voice service is unavailable or failed to start a session. Confirm the CareerGuard voice service is running and Gemini API credentials are configured.'
+  }
+
+  if (rawMessage) {
+    return rawMessage
+  }
+
+  return 'Unable to connect to the voice assistant right now.'
+}
+
+function getStatusMeta(status, botSpeaking, micMuted) {
+  if (status === 'connecting') {
+    return {
+      primary: 'Connecting',
+      detail: 'Setting up microphone & WebRTC…',
+      dotClass: 'bg-amber-400 animate-pulse',
+    }
+  }
+  if (status === 'connected') {
+    return {
+      primary: 'Connected',
+      detail: botSpeaking ? 'Assistant speaking' : micMuted ? 'Microphone muted' : 'Listening',
+      dotClass: 'bg-emerald-400 animate-pulse',
+    }
+  }
+  if (status === 'disconnected') {
+    return {
+      primary: 'Disconnected',
+      detail: 'Conversation ended',
+      dotClass: 'bg-slate-400',
+    }
+  }
+  if (status === 'error') {
+    return {
+      primary: 'Connection failed',
+      detail: 'Unable to reach assistant',
+      dotClass: 'bg-rose-500',
+    }
+  }
+  return {
+    primary: 'Ready',
+    detail: 'Not connected',
+    dotClass: 'bg-slate-400',
+  }
+}
+
+export default function VoiceAssistant() {
+  const { session } = useAuth()
+  const accessToken = session?.access_token ?? null
+
+  const [open, setOpen] = useState(false)
+  const [status, setStatus] = useState('idle') // 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error'
+  const [micMuted, setMicMuted] = useState(false)
+  const [botSpeaking, setBotSpeaking] = useState(false)
+  const [error, setError] = useState(null)
+  const [audioBlocked, setAudioBlocked] = useState(false)
+
+  const panelId = useId()
+  const launcherRef = useRef(null)
+  const botAudioRef = useRef(null)
+  const clientRef = useRef(null)
+  const attemptRef = useRef(0)
+  const mountedRef = useRef(true)
+  const statusRef = useRef('idle')
+
+  const updateStatus = useCallback((next) => {
+    statusRef.current = next
+    setStatus(next)
+  }, [])
+
+  const attachAudioTrack = useCallback((track) => {
+    const audioEl = botAudioRef.current
+    if (!track || track.kind !== 'audio' || !audioEl) return
+    const existingTracks =
+      audioEl.srcObject && typeof audioEl.srcObject.getAudioTracks === 'function'
+        ? audioEl.srcObject.getAudioTracks()
+        : []
+    if (existingTracks.some((t) => t === track)) return
+    audioEl.srcObject = new MediaStream([track])
+    const playPromise = audioEl.play?.()
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {
+        if (mountedRef.current) setAudioBlocked(true)
+      })
+    }
+  }, [])
+
+  const clearAudioElement = useCallback(() => {
+    const audioEl = botAudioRef.current
+    if (audioEl) {
+      audioEl.srcObject = null
+    }
+    if (mountedRef.current) {
+      setAudioBlocked(false)
+    }
+  }, [])
+
+  const teardownClient = useCallback(async () => {
+    attemptRef.current += 1
+    const active = clientRef.current
+    clientRef.current = null
+    clearAudioElement()
+    if (active) {
+      try {
+        await active.disconnect()
+      } catch {
+        // Ignore teardown errors when closing transport.
+      }
+    }
+  }, [clearAudioElement])
+
+  // Disconnect cleanly on unmount.
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      void teardownClient()
+    }
+  }, [teardownClient])
+
+  // Disconnect immediately if user logs out or session expires.
+  useEffect(() => {
+    if (!accessToken && clientRef.current) {
+      void teardownClient().then(() => {
+        if (mountedRef.current) {
+          updateStatus('disconnected')
+          setBotSpeaking(false)
+          setMicMuted(false)
+        }
+      })
+    }
+  }, [accessToken, teardownClient, updateStatus])
+
+  // Close expanded panel on Escape.
+  useEffect(() => {
+    if (!open) return undefined
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        setOpen(false)
+        launcherRef.current?.focus()
+      }
+    }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [open])
+
+  const handleDisconnect = useCallback(async () => {
+    await teardownClient()
+    if (mountedRef.current) {
+      updateStatus('disconnected')
+      setBotSpeaking(false)
+      setMicMuted(false)
+    }
+  }, [teardownClient, updateStatus])
+
+  const handleStart = useCallback(async () => {
+    if (clientRef.current || statusRef.current === 'connecting' || statusRef.current === 'connected') {
+      return
+    }
+
+    if (!accessToken) {
+      setError('Sign in to start a voice conversation.')
+      updateStatus('error')
+      return
+    }
+
+    const attempt = ++attemptRef.current
+    const isCurrentAttempt = () => mountedRef.current && attemptRef.current === attempt
+
+    setError(null)
+    setAudioBlocked(false)
+    setBotSpeaking(false)
+    setMicMuted(false)
+    updateStatus('connecting')
+
+    let client = null
+    let webrtcConnected = false
+    let hadError = false
+
+    try {
+      const transport = new SmallWebRTCTransport()
+
+      client = new PipecatClient({
+        transport,
+        enableMic: true,
+        enableCam: false,
+        callbacks: {
+          onConnected: () => {
+            if (!isCurrentAttempt() || hadError || statusRef.current === 'error') return
+            webrtcConnected = true
+            updateStatus('connected')
+            setMicMuted(!client.isMicEnabled)
+            const remoteAudio = client.tracks?.()?.bot?.audio
+            if (remoteAudio) attachAudioTrack(remoteAudio)
+          },
+          onBotReady: () => {
+            if (!isCurrentAttempt() || hadError || statusRef.current === 'error') return
+            webrtcConnected = true
+            updateStatus('connected')
+            const remoteAudio = client.tracks?.()?.bot?.audio
+            if (remoteAudio) attachAudioTrack(remoteAudio)
+          },
+          onDisconnected: () => {
+            clearAudioElement()
+            if (clientRef.current === client) {
+              clientRef.current = null
+            }
+            if (!mountedRef.current) return
+            setBotSpeaking(false)
+            setMicMuted(false)
+            if (statusRef.current !== 'error') {
+              updateStatus('disconnected')
+            }
+          },
+          onTransportStateChanged: (nextState) => {
+            if (!isCurrentAttempt()) return
+            if ((nextState === 'connected' || nextState === 'ready') && !hadError && statusRef.current !== 'error') {
+              webrtcConnected = true
+              updateStatus('connected')
+            } else if (nextState === 'error') {
+              hadError = true
+              updateStatus('error')
+            }
+          },
+          onBotStartedSpeaking: () => {
+            if (isCurrentAttempt()) setBotSpeaking(true)
+          },
+          onBotStoppedSpeaking: () => {
+            if (isCurrentAttempt()) setBotSpeaking(false)
+          },
+          onTrackStarted: (track, participant) => {
+            if (!isCurrentAttempt()) return
+            if (track?.kind === 'audio' && !participant?.local) {
+              attachAudioTrack(track)
+            }
+          },
+          onTrackStopped: (track, participant) => {
+            if (track?.kind === 'audio' && !participant?.local) {
+              clearAudioElement()
+            }
+          },
+          onDeviceError: (deviceErr) => {
+            if (!isCurrentAttempt()) return
+            hadError = true
+            setError(formatVoiceError(deviceErr))
+            updateStatus('error')
+          },
+          onError: (rtviMsg) => {
+            if (!isCurrentAttempt()) return
+            hadError = true
+            const detail =
+              rtviMsg?.data?.message || rtviMsg?.data?.error || 'Voice assistant error occurred.'
+            setError(formatVoiceError(detail))
+            updateStatus('error')
+            if (clientRef.current === client) {
+              clientRef.current = null
+              void client.disconnect().catch(() => {})
+            }
+          },
+        },
+      })
+
+      clientRef.current = client
+
+      // Use native Headers so SmallWebRTCTransport preserves Authorization on /start, POST offer, and PATCH ICE candidates.
+      const authHeaders = new Headers({
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      })
+
+      const startBotParams = {
+        endpoint: VOICE_START_ENDPOINT,
+        headers: authHeaders,
+        requestData: {
+          transport: 'webrtc',
+          enableDefaultIceServers: true,
+        },
+      }
+
+      const startResponse = await client.startBot(startBotParams)
+      if (!isCurrentAttempt()) {
+        await client.disconnect().catch(() => {})
+        return
+      }
+
+      if (
+        startResponse &&
+        typeof startResponse === 'object' &&
+        'iceConfig' in startResponse &&
+        Array.isArray(startResponse.iceConfig?.iceServers)
+      ) {
+        transport.iceServers = startResponse.iceConfig.iceServers
+      }
+
+      await client.connect(startResponse)
+      if (!isCurrentAttempt()) {
+        await client.disconnect().catch(() => {})
+        return
+      }
+
+      // Only transition to Connected if WebRTC actually connected and no error occurred.
+      if (!hadError && statusRef.current !== 'error' && (webrtcConnected || client.connected)) {
+        updateStatus('connected')
+        setMicMuted(!client.isMicEnabled)
+      }
+    } catch (err) {
+      if (clientRef.current === client) {
+        clientRef.current = null
+      }
+      await client?.disconnect().catch(() => {})
+      clearAudioElement()
+      if (isCurrentAttempt()) {
+        setError(formatVoiceError(err))
+        updateStatus('error')
+        setBotSpeaking(false)
+      }
+    }
+  }, [accessToken, attachAudioTrack, clearAudioElement, updateStatus])
+
+  function handleToggleMute() {
+    const client = clientRef.current
+    if (!client || status !== 'connected') return
+    const nextEnabled = micMuted
+    client.enableMic(nextEnabled)
+    setMicMuted(!nextEnabled)
+  }
+
+  function handleEnableAudio() {
+    const audioEl = botAudioRef.current
+    if (!audioEl) return
+    audioEl
+      .play?.()
+      .then(() => setAudioBlocked(false))
+      .catch(() => setAudioBlocked(true))
+  }
+
+  const meta = getStatusMeta(status, botSpeaking, micMuted)
+  const isActive = status === 'connecting' || status === 'connected'
+
+  return (
+    <>
+      {/* Hidden audio sink for incoming Gemini Live bot speech */}
+      <audio ref={botAudioRef} autoPlay playsInline className="sr-only" aria-hidden="true" />
+
+      {open && (
+        <section
+          id={panelId}
+          role="region"
+          aria-label="CareerGuard Voice Assistant"
+          className="fixed inset-x-3 bottom-20 z-[26] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-[var(--shadow-elevated)] sm:inset-x-auto sm:right-44 sm:w-80"
+        >
+          <div className="flex items-start justify-between gap-3 bg-navy-900 px-4 py-3.5 text-white">
+            <div className="flex min-w-0 items-start gap-2.5">
+              <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-brand-600/25 text-teal-300 ring-1 ring-teal-400/30">
+                <Mic className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold tracking-tight text-white">
+                  Voice Assistant
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-300">
+                  Talk live with CareerGuard AI
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              aria-label="Minimize voice assistant"
+              className="rounded-lg p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="space-y-3.5 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+              <div className="flex items-center gap-2 text-xs font-medium text-slate-800">
+                <span className={`h-2.5 w-2.5 rounded-full ${meta.dotClass}`} aria-hidden="true" />
+                <span>{meta.primary}</span>
+                <span className="text-slate-400">·</span>
+                <span className="text-slate-600">{meta.detail}</span>
+              </div>
+
+              {status === 'connected' && (
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                      micMuted
+                        ? 'bg-rose-100 text-rose-700'
+                        : 'bg-emerald-100 text-emerald-700'
+                    }`}
+                  >
+                    {micMuted ? 'Muted' : 'Unmuted'}
+                  </span>
+                  {botSpeaking && (
+                    <Volume2 className="h-4 w-4 text-brand-600" aria-hidden="true" />
+                  )}
+                </div>
+              )}
+            </div>
+
+            {error && <Alert variant="error">{error}</Alert>}
+
+            {audioBlocked && status === 'connected' && (
+              <button
+                type="button"
+                onClick={handleEnableAudio}
+                className="w-full rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900 hover:bg-amber-100"
+              >
+                Browser blocked audio autoplay — click to enable assistant audio
+              </button>
+            )}
+
+            <p className="text-xs leading-relaxed text-slate-600">
+              {status === 'connected'
+                ? 'Your microphone is live. Ask questions about suspicious job offers, red flags, or how to verify recruiters.'
+                : status === 'connecting'
+                  ? 'Requesting microphone access and establishing a secure WebRTC audio session…'
+                  : status === 'disconnected'
+                    ? 'The voice session is disconnected. Start a new conversation whenever you are ready.'
+                    : 'Start a real-time voice conversation using your microphone.'}
+            </p>
+
+            <div className="flex flex-col gap-2">
+              {!isActive ? (
+                <button
+                  type="button"
+                  onClick={handleStart}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-brand-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-2"
+                >
+                  {status === 'error' ? (
+                    <>
+                      <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                      Retry connection
+                    </>
+                  ) : (
+                    <>
+                      <Phone className="h-4 w-4" aria-hidden="true" />
+                      Start conversation
+                    </>
+                  )}
+                </button>
+              ) : (
+                <div className="flex items-center gap-2">
+                  {status === 'connected' && (
+                    <button
+                      type="button"
+                      onClick={handleToggleMute}
+                      aria-label={micMuted ? 'Unmute microphone' : 'Mute microphone'}
+                      aria-pressed={micMuted}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+                    >
+                      {micMuted ? (
+                        <>
+                          <MicOff className="h-4 w-4 text-rose-600" aria-hidden="true" />
+                          <span>Unmute</span>
+                        </>
+                      ) : (
+                        <>
+                          <Mic className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                          <span>Mute</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleDisconnect}
+                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-rose-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2"
+                  >
+                    {status === 'connecting' ? (
+                      <>
+                        <Spinner className="h-4 w-4" />
+                        <span>Cancel</span>
+                      </>
+                    ) : (
+                      <>
+                        <PhoneOff className="h-4 w-4" aria-hidden="true" />
+                        <span>End conversation</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Floating voice launcher positioned beside HelpChatbot */}
+      <button
+        ref={launcherRef}
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        aria-expanded={open}
+        aria-controls={panelId}
+        aria-label={open ? 'Close Voice Assistant' : 'Open Voice Assistant'}
+        className="fixed bottom-5 right-20 z-[25] inline-flex items-center gap-2 rounded-full bg-brand-600 px-4 py-3 text-sm font-semibold text-white shadow-[var(--shadow-elevated)] ring-1 ring-white/15 transition hover:bg-brand-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-2 sm:right-44"
+      >
+        {status === 'connected' && (
+          <span className="h-2 w-2 rounded-full bg-emerald-300 animate-pulse" aria-hidden="true" />
+        )}
+        <Mic className="h-5 w-5" aria-hidden="true" />
+        <span className="hidden sm:inline">
+          {status === 'connected' ? 'Voice live' : 'Voice chat'}
+        </span>
+      </button>
+    </>
+  )
+}

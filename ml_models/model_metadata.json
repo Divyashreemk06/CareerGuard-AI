@@ -1,0 +1,144 @@
+{
+  "model_version": "final-svm-tfidf-v1",
+  "algorithm": "TfidfVectorizer + LinearSVC",
+  "trained_at": null,
+  "dataset_name": "fake_job_postings.csv",
+  "dataset_source": "victor/real-or-fake-fake-jobposting-prediction",
+  "classes": [
+    "legitimate",
+    "fake"
+  ],
+  "input_fields": [
+    "title",
+    "company_profile",
+    "description",
+    "requirements",
+    "benefits",
+    "department",
+    "industry",
+    "function",
+    "employment_type",
+    "required_education",
+    "required_experience",
+    "salary_range",
+    "location"
+  ],
+  "input_format": "title + company_profile + description + requirements + benefits + department + industry + function + employment_type + required_education + required_experience + salary_range + location",
+  "decision_threshold": -0.07895962919957555,
+  "is_calibrated_probability": false,
+  "dataset_summary": {
+    "dataset_name": "fake_job_postings.csv",
+    "source": "victor/real-or-fake-fake-jobposting-prediction",
+    "total_records": 17880,
+    "genuine_records": 17014,
+    "fraudulent_records": 866,
+    "exact_duplicate_rows": 0,
+    "duplicate_combined_text_records": 292,
+    "unique_combined_text_records": 17588
+  },
+  "evaluation_split": {
+    "method": "StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)",
+    "selected_fold": 1,
+    "duplicate_aware": true,
+    "train_records": 14299,
+    "test_records": 3581,
+    "train_genuine": 13607,
+    "train_fraudulent": 692,
+    "test_genuine": 3407,
+    "test_fraudulent": 174,
+    "duplicate_combined_texts_across_train_test": 0,
+    "threshold_selection": "Five-fold StratifiedGroupKFold out-of-fold predictions on the training data maximizing F1",
+    "reconstruction_verification": "Reconstructed exact Colab scikit-learn 1.6.1 StratifiedGroupKFold split (pre-PR #32540 shuffle semantics + pandas default NA handling); verified by reproducing Cell 28 (accuracy 0.988550684166434) and Cell 46 ([[3393, 14], [21, 153]], accuracy 0.9902261938006144) identically."
+  },
+  "training_config": {
+    "pipeline": [
+      {
+        "step": "TfidfVectorizer",
+        "params": {
+          "max_features": 50000,
+          "min_df": 1,
+          "ngram_range": [
+            1,
+            2
+          ],
+          "stop_words": "english",
+          "sublinear_tf": true
+        }
+      },
+      {
+        "step": "LinearSVC",
+        "params": {
+          "C": 5,
+          "class_weight": "balanced",
+          "random_state": 42
+        }
+      }
+    ],
+    "decision_threshold": -0.07895962919957555,
+    "grid_search_best_cv_f1": 0.8675504349382415,
+    "scikit_learn_version": null
+  },
+  "metrics": {
+    "evaluation_scope": "final_exported_model_duplicate_aware_test_split",
+    "evaluated_artifact": "ml_models/final_svm_model.pkl",
+    "test_records": 3581,
+    "accuracy": 0.9907846970120078,
+    "fraud_precision": 0.937888198757764,
+    "fraud_recall": 0.867816091954023,
+    "fraud_f1": 0.9014925373134328,
+    "genuine_precision": 0.9932748538011696,
+    "genuine_recall": 0.9970648664514236,
+    "genuine_f1": 0.9951662516478688,
+    "macro_f1": 0.9483293944806508,
+    "weighted_f1": 0.9906146665336013,
+    "pr_auc": 0.9490133598428863,
+    "pr_auc_method": "sklearn.metrics.average_precision_score(y_test, decision_function(X_test)) on held-out split n=3581 (trapezoidal auc(recall, precision) = 0.9489478781615962)",
+    "confusion_matrix": [
+      [
+        3397,
+        10
+      ],
+      [
+        23,
+        151
+      ]
+    ],
+    "confusion_matrix_labels": [
+      "legitimate",
+      "fake"
+    ],
+    "earlier_experiment_cell46": {
+      "config": "TfidfVectorizer(max_features=30000, min_df=2, ngram_range=(1, 2), stop_words='english', sublinear_tf=True) + LinearSVC(C=2, class_weight='balanced', random_state=42)",
+      "test_records": 3581,
+      "accuracy": 0.9902261938006144,
+      "fraud_precision": 0.9161676647,
+      "fraud_recall": 0.8793103448,
+      "fraud_f1": 0.8973607038,
+      "genuine_precision": 0.9938488576,
+      "genuine_recall": 0.9958908130,
+      "genuine_f1": 0.9948687876,
+      "macro_f1": 0.9461147457,
+      "weighted_f1": 0.9901308913,
+      "pr_auc": null,
+      "confusion_matrix": [
+        [
+          3393,
+          14
+        ],
+        [
+          21,
+          153
+        ]
+      ]
+    }
+  },
+  "limitations": [
+    "Exact scikit-learn version was not printed via sklearn.__version__ during training/export in the Colab notebook (Cell 0 pip output lists scikit-learn 1.6.1).",
+    "Training date is not recorded in the Colab notebook (ml/Copy_of_CareerGuard_AI_ML_Training_ipyn.ipynb); trained_at is intentionally null rather than using .pkl file timestamps.",
+    "Evaluating final_svm_model.pkl locally required reconstructing the scikit-learn 1.6.1 StratifiedGroupKFold split (pre-1.8 PR #32540 shuffle semantics) because scikit-learn 1.9.1 yields a different split (14,304 / 3,576) that overlaps Colab's training data; the reconstructed 14,299 / 3,581 split was verified by exact reproduction of notebook Cell 28 and Cell 46 outputs.",
+    "Local evaluation of final_svm_model.pkl runs under scikit-learn 1.9.1 on estimators serialized with scikit-learn 1.6.1.",
+    "PR-AUC (average_precision_score = 0.9490133598428863) was computed using continuous LinearSVC.decision_function() scores on the held-out n=3,581 test set; Cell 46 of the earlier experiment did not compute PR-AUC.",
+    "LinearSVC outputs are uncalibrated decision margins; ml_risk_score / fake_probability is a threshold-centered monotonic logistic scaling of (decision_function - threshold), not a statistical fraud probability."
+  ],
+  "notes": "Primary metrics are from evaluating the exported artifact (ml_models/final_svm_model.pkl: max_features=50000, min_df=1, C=5) at decision_threshold (-0.07895962919957555) on the verified reconstructed duplicate-aware held-out test set (StratifiedGroupKFold fold 1, n=3581). The earlier Cell 46 experiment (max_features=30000, min_df=2, C=2; confusion matrix [[3393, 14], [21, 153]]) is kept separate under metrics.earlier_experiment_cell46 for comparison."
+}

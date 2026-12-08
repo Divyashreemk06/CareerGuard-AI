@@ -1,0 +1,18 @@
+# Pinned production runtime dependencies for CareerGuard AI Backend (Python 3.13)
+# Aligned with scikit-learn==1.6.1 used to serialize ml_models/final_svm_model.pkl.
+fastapi==0.165.2
+uvicorn[standard]==0.56.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+email-validator==2.4.0
+python-dotenv==1.2.4
+PyJWT[crypto]==2.15.1
+httpx==0.28.1
+supabase==2.34.1
+python-multipart==0.0.34
+pypdf==6.21.4
+python-docx==1.2.0
+scikit-learn==1.6.1
+joblib==1.6.0
+numpy==2.5.5
+scipy==1.18.1

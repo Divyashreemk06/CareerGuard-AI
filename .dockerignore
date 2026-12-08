@@ -1,0 +1,35 @@
+# Version control & local backups
+.git/
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Secrets and local environment files anywhere in repo
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+**/*.p12
+
+# Unneeded repository directories for the FastAPI Docker image
+frontend/
+ml/
+ml_experiments/
+supabase/
+voice-assistant/
+voice-service/
+*.md
+
+# Backend local virtualenvs, caches, and tests
+backend/.venv/
+backend/venv/
+backend/.pytest_cache/
+backend/app/tests/
+**/__pycache__/
+**/*.py[cod]
+**/*.csv
+**/*.db
+**/*.sqlite3

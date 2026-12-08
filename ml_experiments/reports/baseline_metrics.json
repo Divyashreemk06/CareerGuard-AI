@@ -1,0 +1,99 @@
+{
+  "audit_timestamp_utc": "2026-12-08T09:02:51.398120+00:00",
+  "runtime": {
+    "python_version": "3.13.7",
+    "scikit_learn_version": "1.6.1",
+    "joblib_version": "1.6.0",
+    "numpy_version": "2.5.5"
+  },
+  "artifact_sha256": {
+    "final_svm_model.pkl": "D80E9E807A0665E1FA87866F1041F4EE0F6510F6DCCAA4BBB4579EA57C89537F",
+    "decision_threshold.pkl": "64181D162C406EBA62853D72288DCD39218B1C5C9E78829529C2B6A8B926ADBA"
+  },
+  "model_configuration": {
+    "pipeline_steps": [
+      "TfidfVectorizer",
+      "LinearSVC"
+    ],
+    "vectorizer_params": {
+      "max_features": 50000,
+      "min_df": 1,
+      "ngram_range": [
+        1,
+        2
+      ],
+      "stop_words": "english",
+      "sublinear_tf": true,
+      "vocabulary_size": 50000
+    },
+    "classifier_params": {
+      "C": 5,
+      "class_weight": "balanced",
+      "random_state": 42
+    },
+    "classes_": [
+      0,
+      1
+    ],
+    "decision_threshold": -0.07895962919957555,
+    "feature_order": [
+      "title",
+      "company_profile",
+      "description",
+      "requirements",
+      "benefits",
+      "department",
+      "industry",
+      "function",
+      "employment_type",
+      "required_education",
+      "required_experience",
+      "salary_range",
+      "location"
+    ]
+  },
+  "dataset": {
+    "name": "fake_job_postings.csv",
+    "total_records": 17880,
+    "genuine_records": 17014,
+    "fraudulent_records": 866,
+    "unique_combined_text": 17588,
+    "train_records": 14299,
+    "train_genuine": 13607,
+    "train_fraudulent": 692,
+    "test_records": 3581,
+    "test_genuine": 3407,
+    "test_fraudulent": 174,
+    "cross_split_overlap": 0
+  },
+  "held_out_test_metrics": {
+    "n_samples": 3581,
+    "confusion_matrix": [
+      [
+        3397,
+        10
+      ],
+      [
+        23,
+        151
+      ]
+    ],
+    "tn": 3397,
+    "fp": 10,
+    "fn": 23,
+    "tp": 151,
+    "accuracy": 0.9907846970120078,
+    "fraud_precision": 0.937888198757764,
+    "fraud_recall": 0.867816091954023,
+    "fraud_f1": 0.9014925373134328,
+    "genuine_precision": 0.9932748538011696,
+    "genuine_recall": 0.9970648664514236,
+    "genuine_f1": 0.9951662516478688,
+    "macro_f1": 0.9483293944806508,
+    "weighted_f1": 0.9906146665336013,
+    "fpr": 0.0029351335485764602,
+    "fnr": 0.13218390804597702,
+    "pr_auc_ap": 0.9490133598428863,
+    "pr_auc_trapz": 0.9489478781615962
+  }
+}
