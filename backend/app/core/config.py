@@ -109,24 +109,36 @@ class Settings(BaseSettings):
         path = Path(self.model_metadata_path)
         return path if path.is_absolute() else (BACKEND_DIR / path).resolve()
 
+    @staticmethod
+    def _clean_url_value(raw: str) -> str:
+        return raw.strip().strip("\"'").strip().rstrip("/")
+
     @property
     def is_supabase_configured(self) -> bool:
-        return bool(self.supabase_url.strip() and self.supabase_service_role_key.strip())
+        return bool(self._clean_url_value(self.supabase_url) and self.supabase_service_role_key.strip())
 
     @property
     def effective_jwks_url(self) -> str:
-        if self.supabase_jwks_url.strip():
-            return self.supabase_jwks_url.strip()
-        base = self.supabase_url.strip().rstrip("/")
+        explicit = self._clean_url_value(self.supabase_jwks_url)
+        if explicit:
+            return explicit
+        base = self._clean_url_value(self.supabase_url)
+        if base.endswith("/auth/v1"):
+            return f"{base}/.well-known/jwks.json"
         if base:
             return f"{base}/auth/v1/.well-known/jwks.json"
         return ""
 
     @property
     def expected_jwt_issuer(self) -> str:
-        base = self.supabase_url.strip().rstrip("/")
+        base = self._clean_url_value(self.supabase_url)
         if base:
+            if base.endswith("/auth/v1"):
+                return base
             return f"{base}/auth/v1"
+        jwks = self._clean_url_value(self.supabase_jwks_url)
+        if jwks.endswith("/.well-known/jwks.json"):
+            return jwks.removesuffix("/.well-known/jwks.json")
         return ""
 
     @property

@@ -101,4 +101,33 @@ describe('apiRequest cancellation and response parsing', () => {
     expect(init.headers.Authorization).toBe('Bearer test-jwt-token')
     expect(init.headers['Content-Type']).toBe('application/json')
   })
+
+  it('refreshes Supabase session once on 401 and retries with the updated Bearer token', async () => {
+    const { supabase } = await import('./supabase')
+    supabase.auth.refreshSession = vi.fn(async () => ({
+      data: { session: { access_token: 'refreshed-jwt-token' } },
+      error: null,
+    }))
+
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        json: async () => ({ error: { code: 'UNAUTHENTICATED', message: 'Expired' } }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 'user-1', full_name: 'Student' }),
+      })
+
+    const result = await apiRequest('/me')
+    expect(result).toEqual({ id: 'user-1', full_name: 'Student' })
+    expect(supabase.auth.refreshSession).toHaveBeenCalledTimes(1)
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2)
+    expect(globalThis.fetch.mock.calls[0][1].headers.Authorization).toBe('Bearer test-jwt-token')
+    expect(globalThis.fetch.mock.calls[1][1].headers.Authorization).toBe('Bearer refreshed-jwt-token')
+    delete supabase.auth.refreshSession
+  })
 })

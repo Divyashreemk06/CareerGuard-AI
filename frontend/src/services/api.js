@@ -23,6 +23,17 @@ async function getAccessToken() {
   return data.session?.access_token ?? null
 }
 
+async function refreshAccessToken() {
+  if (!supabase || typeof supabase.auth?.refreshSession !== 'function') return null
+  try {
+    const { data, error } = await supabase.auth.refreshSession()
+    if (error) return null
+    return data.session?.access_token ?? null
+  } catch {
+    return null
+  }
+}
+
 /**
  * Generic JSON request helper.
  * Attaches `Authorization: Bearer <access_token>` when a Supabase session exists.
@@ -43,17 +54,27 @@ export async function apiRequest(path, { method = 'GET', body, query, signal } =
   const token = await getAccessToken()
   if (token) headers.Authorization = `Bearer ${token}`
 
-  let response
-  try {
-    response = await fetch(url, {
-      method,
-      headers,
-      body: body !== undefined ? (isFormData ? body : JSON.stringify(body)) : undefined,
-      signal,
-    })
-  } catch (err) {
-    if (err?.name === 'AbortError') throw err
-    throw new ApiError(0, 'NETWORK_ERROR', 'Could not reach the server.')
+  const send = async (requestHeaders) => {
+    try {
+      return await fetch(url, {
+        method,
+        headers: requestHeaders,
+        body: body !== undefined ? (isFormData ? body : JSON.stringify(body)) : undefined,
+        signal,
+      })
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err
+      throw new ApiError(0, 'NETWORK_ERROR', 'Could not reach the server.')
+    }
+  }
+
+  let response = await send(headers)
+
+  if (response.status === 401 && token) {
+    const refreshedToken = await refreshAccessToken()
+    if (refreshedToken && refreshedToken !== token) {
+      response = await send({ ...headers, Authorization: `Bearer ${refreshedToken}` })
+    }
   }
 
   if (response.status === 204) return null

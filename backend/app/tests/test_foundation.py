@@ -690,3 +690,137 @@ def test_production_disables_api_docs_and_adds_security_headers(tmp_path: Path) 
     assert prod_docs.status_code == 404
     assert prod_redoc.status_code == 404
     assert prod_openapi.status_code == 404
+
+
+def test_es256_jwks_url_normalization_httpx_fallback_and_protected_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from uuid import UUID
+    from jwt import PyJWKClientConnectionError
+
+    private_key, jwk_dict = _make_es256_keypair_and_jwk(kid="e9964bdc-5379-498c-8a9a-af54160f47f3")
+    jwk_without_alg = {k: v for k, v in jwk_dict.items() if k != "alg"}
+
+    # 1. Settings normalizes quotes, trailing slashes, and /auth/v1 suffixes
+    quoted_settings = Settings(
+        _env_file=None,
+        model_path=str(tmp_path / "missing_model.pkl"),
+        model_threshold_path=str(tmp_path / "missing_threshold.pkl"),
+        model_metadata_path=str(tmp_path / "missing_metadata.json"),
+        supabase_url='"https://jutfjmfateigdnnnihzz.supabase.co/auth/v1/"',
+        supabase_jwks_url='"https://jutfjmfateigdnnnihzz.supabase.co/auth/v1/.well-known/jwks.json"',
+        supabase_service_role_key="dummy-service-role-key",
+        supabase_jwt_secret="",
+    )
+    assert (
+        quoted_settings.effective_jwks_url
+        == "https://jutfjmfateigdnnnihzz.supabase.co/auth/v1/.well-known/jwks.json"
+    )
+    assert quoted_settings.expected_jwt_issuer == "https://jutfjmfateigdnnnihzz.supabase.co/auth/v1"
+
+    jwks_only_settings = Settings(
+        _env_file=None,
+        model_path=str(tmp_path / "missing_model.pkl"),
+        model_threshold_path=str(tmp_path / "missing_threshold.pkl"),
+        model_metadata_path=str(tmp_path / "missing_metadata.json"),
+        supabase_url="",
+        supabase_jwks_url="https://jutfjmfateigdnnnihzz.supabase.co/auth/v1/.well-known/jwks.json",
+        supabase_service_role_key="dummy-service-role-key",
+        supabase_jwt_secret="",
+    )
+    assert jwks_only_settings.expected_jwt_issuer == "https://jutfjmfateigdnnnihzz.supabase.co/auth/v1"
+
+    # 2. If urllib PyJWKClient raises PyJWKClientConnectionError, httpx fallback succeeds cleanly
+    class _FailingPyJWKClient:
+        def get_signing_key_from_jwt(self, _token: str) -> PyJWK:
+            raise PyJWKClientConnectionError("urllib blocked")
+
+    monkeypatch.setattr("app.core.security._get_jwk_client", lambda _url: _FailingPyJWKClient())
+    monkeypatch.setattr(
+        httpx,
+        "get",
+        lambda url, **_kwargs: httpx.Response(
+            200,
+            json={"keys": [jwk_without_alg]},
+            request=httpx.Request("GET", url),
+        ),
+    )
+
+    user_id = uuid4()
+    now = int(datetime.now(timezone.utc).timestamp())
+    valid_token = jwt.encode(
+        {
+            "sub": str(user_id),
+            "email": "student@example.com",
+            "iss": "https://jutfjmfateigdnnnihzz.supabase.co/auth/v1",
+            "aud": "authenticated",
+            "exp": now + 300,
+        },
+        private_key,
+        algorithm="ES256",
+        headers={"kid": "e9964bdc-5379-498c-8a9a-af54160f47f3"},
+    )
+    expired_token = jwt.encode(
+        {
+            "sub": str(user_id),
+            "email": "student@example.com",
+            "iss": "https://jutfjmfateigdnnnihzz.supabase.co/auth/v1",
+            "aud": "authenticated",
+            "exp": now - 60,
+        },
+        private_key,
+        algorithm="ES256",
+        headers={"kid": "e9964bdc-5379-498c-8a9a-af54160f47f3"},
+    )
+
+    # Protected endpoints (/me, /settings, /dashboard/summary) succeed with ES256 JWKS token
+    app = create_app(quoted_settings)
+    profile_row = {
+        "id": str(user_id),
+        "full_name": "ES256 Student",
+        "college": "NIT",
+        "role": "user",
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "theme_preference": "system",
+    }
+
+    class _FakeProfileRepo:
+        def __init__(self, _client: object) -> None:
+            pass
+
+        def get_by_id(self, requested_id: UUID) -> dict[str, object] | None:
+            return profile_row if requested_id == user_id else None
+
+    class _FakeDashboardService:
+        def get_user_summary(self, _user_id: UUID) -> dict[str, object]:
+            return {
+                "total_analyses": 0,
+                "by_risk_level": {"low": 0, "medium": 0, "high": 0},
+                "by_posting_type": {"job": 0, "internship": 0},
+                "total_reports": 0,
+                "recent_analyses": [],
+            }
+
+    monkeypatch.setattr("app.core.security.get_supabase_client", lambda _s: object())
+    monkeypatch.setattr("app.core.security.ProfileRepository", _FakeProfileRepo)
+    monkeypatch.setattr("app.api.deps.get_supabase_client", lambda _s: object())
+    monkeypatch.setattr("app.api.deps.ProfileRepository", _FakeProfileRepo)
+    from app.api.deps import get_dashboard_service
+
+    app.dependency_overrides[get_dashboard_service] = lambda: _FakeDashboardService()
+
+    with TestClient(app) as client:
+        for path in ("/api/v1/me", "/api/v1/settings", "/api/v1/dashboard/summary"):
+            ok_resp = client.get(path, headers={"Authorization": f"Bearer {valid_token}"})
+            assert ok_resp.status_code == 200
+
+            exp_resp = client.get(path, headers={"Authorization": f"Bearer {expired_token}"})
+            assert exp_resp.status_code == 401
+
+            bad_resp = client.get(path, headers={"Authorization": "Bearer invalid.jwt.token"})
+            assert bad_resp.status_code == 401
+
+            no_auth_resp = client.get(path)
+            assert no_auth_resp.status_code == 401
