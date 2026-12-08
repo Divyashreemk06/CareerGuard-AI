@@ -50,6 +50,8 @@ const INITIAL_FORM = {
 }
 
 const PDF_MAX_BYTES = 5 * 1024 * 1024
+const MIN_DESCRIPTION_CHARS = 30
+const MAX_DESCRIPTION_CHARS = 10000
 
 function isValidHttpUrl(value) {
   try {
@@ -60,10 +62,42 @@ function isValidHttpUrl(value) {
   }
 }
 
-function validateForm(form) {
+function titleFromFilename(fileName) {
+  if (!fileName || typeof fileName !== 'string') return ''
+  const base = fileName.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim()
+  return base.length >= 3 ? base.slice(0, 200) : 'Uploaded Posting Document'
+}
+
+function extractFallbackFields(text, fileName) {
+  if (!text || !text.trim()) return {}
+  const normalized = text.replace(/\r\n/g, '\n').trim()
+  const matchFirst = (regex, maxLen) => {
+    const m = normalized.match(regex)
+    const raw = m?.[1]?.replace(/\s+/g, ' ').trim()
+    return raw && raw.length >= 2 ? raw.slice(0, maxLen) : ''
+  }
+
+  const job_title =
+    matchFirst(/^(?:job\s*title|role|position(?:\s*title)?|designation|internship\s*role)\s*[:\-]\s*([^\n]+)$/im, 200) ||
+    titleFromFilename(fileName)
+  const company_name = matchFirst(/^(?:company(?:\s*name)?|organization|employer)\s*[:\-]\s*([^\n]+)$/im, 200)
+  const location = matchFirst(/^(?:work\s*location|job\s*location|office\s*location|location|work\s*mode)\s*[:\-]\s*([^\n]+)$/im, 200)
+  const salary_text =
+    matchFirst(/^(?:salary(?:\s*range)?|monthly\s*stipend|stipend|compensation|package|ctc|pay)\s*[:\-]\s*([^\n]+)$/im, 100) ||
+    matchFirst(/((?:₹|Rs\.?|INR|\$|USD)\s?\d[\d,]*(?:\s*(?:-|to|–)\s*(?:₹|Rs\.?|INR|\$|USD)?\s?\d[\d,]*)?(?:\s*(?:per\s*(?:month|annum|year)|\/\s*(?:month|mo|year|yr)|LPA|CTC))?)/i, 100)
+  const posting_type = /\b(?:intern|internship|stipend)\b/i.test(`${job_title}\n${normalized.slice(0, 400)}`)
+    ? 'internship'
+    : 'job'
+
+  return { posting_type, job_title, company_name, location, salary_text }
+}
+
+function validateForm(form, extractedDoc) {
   const errors = {}
   const title = form.job_title.trim()
-  const description = form.description.trim()
+  const manualDescription = form.description.trim()
+  const extractedDescription = extractedDoc?.extractedText?.trim() || ''
+  const effectiveDescription = manualDescription || extractedDescription
   const company = form.company_name.trim()
   const location = form.location.trim()
   const salary = form.salary_text.trim()
@@ -92,9 +126,11 @@ function validateForm(form) {
     }
   }
 
-  if (description.length < 30) {
-    errors.description = 'Description must be at least 30 characters.'
-  } else if (description.length > 10000) {
+  if (effectiveDescription.length < MIN_DESCRIPTION_CHARS) {
+    errors.description = extractedDoc?.fileName
+      ? 'Extracted text is shorter than 30 characters. Enter or expand the job description manually (at least 30 characters).'
+      : 'Description must be at least 30 characters (or upload a PDF with selectable text).'
+  } else if (effectiveDescription.length > MAX_DESCRIPTION_CHARS) {
     errors.description = 'Description must be at most 10,000 characters.'
   }
 
@@ -141,6 +177,9 @@ export default function AnalyzePage() {
 
   const [selectedDoc, setSelectedDoc] = useState(null)
   const [extractingDoc, setExtractingDoc] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState(0)
+  const [extractedDoc, setExtractedDoc] = useState(null) // { fileName, fileType, extractedText }
+  const [autoFilledFields, setAutoFilledFields] = useState([])
   const [docNotice, setDocNotice] = useState(null)
   const [docError, setDocError] = useState(null)
 
@@ -182,17 +221,95 @@ export default function AnalyzePage() {
     }
   }
 
+  function applyExtractedPosting(extractedText, backendFields, fileName, fileType) {
+    const trimmedText = (extractedText || '').trim().slice(0, MAX_DESCRIPTION_CHARS)
+    const fallback = extractFallbackFields(trimmedText, fileName)
+    const candidates = {
+      posting_type: backendFields?.posting_type || fallback.posting_type || null,
+      job_title: backendFields?.job_title || fallback.job_title || titleFromFilename(fileName),
+      company_name: backendFields?.company_name || fallback.company_name || '',
+      location: backendFields?.location || fallback.location || '',
+      salary_text: backendFields?.salary_text || fallback.salary_text || '',
+      contact_email: backendFields?.contact_email || '',
+      contact_phone: backendFields?.contact_phone || '',
+      posting_url: backendFields?.posting_url || '',
+    }
+
+    const updatedLabels = []
+    const nextAutoKeys = new Set()
+
+    setForm((prev) => {
+      const next = { ...prev, description: trimmedText }
+      nextAutoKeys.add('description')
+
+      const fieldSpecs = [
+        ['job_title', 'Job Title'],
+        ['company_name', 'Company Name'],
+        ['location', 'Location'],
+        ['salary_text', 'Salary / Stipend'],
+        ['contact_email', 'Contact Email'],
+        ['contact_phone', 'Contact Phone'],
+        ['posting_url', 'Posting URL'],
+      ]
+      for (const [key, label] of fieldSpecs) {
+        const val = candidates[key]
+        const canOverwrite = !prev[key].trim() || autoFilledFields.includes(key)
+        if (val && canOverwrite) {
+          next[key] = val
+          updatedLabels.push(label)
+          nextAutoKeys.add(key)
+        }
+      }
+      if (candidates.posting_type && (!autoFilledFields.length || autoFilledFields.includes('posting_type'))) {
+        next.posting_type = candidates.posting_type
+        nextAutoKeys.add('posting_type')
+      }
+      return next
+    })
+
+    setAutoFilledFields([...nextAutoKeys])
+    setErrors((prev) => ({
+      ...prev,
+      description: null,
+      job_title: null,
+      company_name: null,
+      location: null,
+      salary_text: null,
+    }))
+    setExtractedDoc({ fileName, fileType, extractedText: trimmedText })
+
+    const populatedSuffix =
+      updatedLabels.length > 0
+        ? ` Auto-populated: ${updatedLabels.join(', ')} (editable below).`
+        : ' You can review or edit the extracted details below before clicking Analyse Posting.'
+
+    if (trimmedText.length < MIN_DESCRIPTION_CHARS) {
+      setDocNotice(null)
+      setDocError(
+        `${fileType === 'pdf' ? 'PDF' : 'Document'} text was extracted, but only ${trimmedText.length} characters were found. Add more details manually below (minimum 30 characters).`,
+      )
+      return
+    }
+
+    const docLabel = fileType === 'pdf' ? 'PDF' : fileType === 'docx' ? 'DOCX' : 'Document'
+    setDocNotice(
+      `${docLabel} uploaded and text extracted successfully (${trimmedText.length.toLocaleString()} characters).${populatedSuffix}`,
+    )
+  }
+
   async function handleDocPicked(event) {
     const file = event.target.files?.[0]
     event.target.value = ''
     setDocError(null)
     setDocNotice(null)
+    setExtractedDoc(null)
+    setUploadProgress(0)
     if (!file) return
 
     const lower = file.name.toLowerCase()
     if (!lower.endsWith('.pdf') && !lower.endsWith('.docx') && !lower.endsWith('.txt')) {
       setSelectedDoc(null)
-      setDocError('Choose a PDF, DOCX, or plain text (.txt) file.')
+      setDocError('Unsupported file type. Choose a PDF, DOCX, or plain text (.txt) file.')
       return
     }
     if (file.size === 0) {
@@ -210,50 +327,66 @@ export default function AnalyzePage() {
 
     if (lower.endsWith('.txt')) {
       const content = await file.text()
-      const trimmed = content.trim().slice(0, 10000)
+      const trimmed = content.trim().slice(0, MAX_DESCRIPTION_CHARS)
       if (!trimmed) {
-        setDocError('No readable text was found in this text file.')
+        setDocError('No readable text was found in this text file. Enter the job description manually below.')
         return
       }
-      setForm((prev) => ({ ...prev, description: trimmed }))
-      setErrors((prev) => ({ ...prev, description: null }))
-      setDocNotice(
-        'Loaded text from your .txt file into the job description below. Add the job title and run the check.',
-      )
+      setUploadProgress(100)
+      applyExtractedPosting(trimmed, null, file.name, 'txt')
       return
     }
 
     setExtractingDoc(true)
+    setUploadProgress(10)
     try {
-      const result = await extractPostingDocument(file)
+      const result = await extractPostingDocument(file, {
+        onProgress: (pct) => setUploadProgress(pct),
+      })
+      setUploadProgress(100)
       if (result?.extracted_text) {
-        setForm((prev) => ({ ...prev, description: result.extracted_text }))
-        setErrors((prev) => ({ ...prev, description: null }))
-        setDocNotice(
-          result.extraction_note ||
-            `Extracted text from ${result.file_name} into the Job Description field below.`,
+        applyExtractedPosting(
+          result.extracted_text,
+          result.extracted_fields,
+          result.file_name || file.name,
+          result.file_type || (lower.endsWith('.pdf') ? 'pdf' : 'docx'),
         )
       } else {
         setDocError(
           result?.extraction_note ||
-            'No selectable text was found in this document. Try pasting the text manually.',
+            'Text could not be extracted from this PDF (it may be scanned or image-only). Please enter the job description manually below.',
         )
       }
     } catch (err) {
+      setUploadProgress(0)
       setDocError(getApiErrorMessage(err))
     } finally {
       setExtractingDoc(false)
     }
   }
 
+  function handleClearUploadedDoc() {
+    setSelectedDoc(null)
+    setExtractedDoc(null)
+    setAutoFilledFields([])
+    setUploadProgress(0)
+    setDocNotice(null)
+    setDocError(null)
+  }
+
   async function handleSubmit(event) {
     event.preventDefault()
-    const nextErrors = validateForm(form)
+    if (submitting || extractingDoc) return
+
+    const nextErrors = validateForm(form, extractedDoc)
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length > 0) return
 
     setSubmitError(null)
     setSubmitting(true)
+
+    const effectiveDescription =
+      form.description.trim() || extractedDoc?.extractedText?.trim() || ''
 
     const payload = {
       posting_type: form.posting_type,
@@ -265,7 +398,8 @@ export default function AnalyzePage() {
       contact_email: toOptional(form.contact_email),
       contact_phone: toOptional(form.contact_phone),
       posting_url: toOptional(form.posting_url),
-      description: form.description.trim(),
+      description: effectiveDescription,
+      ...(extractedDoc?.extractedText ? { extracted_text: extractedDoc.extractedText } : {}),
       requirements: toOptional(form.requirements),
       benefits: toOptional(form.benefits),
       department: toOptional(form.department),
@@ -304,6 +438,9 @@ export default function AnalyzePage() {
     }
   }
 
+  const hasExtractedDocText = Boolean(
+    extractedDoc?.extractedText && extractedDoc.extractedText.trim().length >= MIN_DESCRIPTION_CHARS,
+  )
   const descriptionLength = form.description.trim().length
 
   return (
@@ -419,6 +556,44 @@ export default function AnalyzePage() {
                   </span>
                 </label>
 
+                {extractingDoc && (
+                  <div className="space-y-1.5" aria-live="polite">
+                    <div className="flex items-center justify-between text-xs font-medium text-slate-600">
+                      <span>Uploading &amp; extracting document text…</span>
+                      <span>{uploadProgress}%</span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-label="Document upload and extraction progress"
+                      aria-valuenow={uploadProgress}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      className="h-2 w-full overflow-hidden rounded-full bg-slate-200"
+                    >
+                      <div
+                        className="h-full rounded-full bg-brand-600 transition-all duration-200"
+                        style={{ width: `${uploadProgress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {selectedDoc && !extractingDoc && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                    <span className="truncate">
+                      Attached: <strong className="text-slate-800">{selectedDoc.name}</strong> (
+                      {formatFileSize(selectedDoc.size)})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleClearUploadedDoc}
+                      className="shrink-0 font-medium text-rose-600 hover:underline"
+                    >
+                      Remove file
+                    </button>
+                  </div>
+                )}
+
                 {docError && <Alert variant="error">{docError}</Alert>}
                 {docNotice && <Alert variant="success">{docNotice}</Alert>}
               </CardContent>
@@ -511,12 +686,21 @@ export default function AnalyzePage() {
               {/* Description */}
               <div>
                 <div className="flex items-center justify-between gap-2">
-                  <label htmlFor={descId} className="block text-sm font-medium text-slate-700">
-                    Job description *
-                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor={descId} className="block text-sm font-medium text-slate-700">
+                      {hasExtractedDocText
+                        ? 'Job description (auto-populated from document)'
+                        : 'Job description *'}
+                    </label>
+                    {hasExtractedDocText && (
+                      <Badge variant="teal">Optional manual edit</Badge>
+                    )}
+                  </div>
                   <span
                     className={`font-mono text-xs ${
-                      descriptionLength < 30 ? 'text-slate-400' : 'text-teal-700'
+                      descriptionLength < MIN_DESCRIPTION_CHARS && !hasExtractedDocText
+                        ? 'text-slate-400'
+                        : 'text-teal-700'
                     }`}
                   >
                     {descriptionLength} / 10,000 chars
@@ -529,7 +713,11 @@ export default function AnalyzePage() {
                   value={form.description}
                   onChange={updateField('description')}
                   disabled={submitting}
-                  placeholder="Paste the full job description, responsibilities, requirements, and any instructions from the recruiter (minimum 30 characters)…"
+                  placeholder={
+                    hasExtractedDocText
+                      ? 'Extracted text is shown here and can be edited before clicking Analyse Posting.'
+                      : 'Paste the full job description, responsibilities, requirements, and any instructions from the recruiter (minimum 30 characters)…'
+                  }
                   className={`mt-1.5 block w-full rounded-xl border bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-xs transition placeholder:text-slate-400 focus:outline-none focus:ring-2 disabled:cursor-not-allowed disabled:bg-slate-100 ${
                     errors.description
                       ? 'border-rose-400 focus:border-rose-500 focus:ring-rose-200'
@@ -540,7 +728,9 @@ export default function AnalyzePage() {
                   <p className="mt-1.5 text-sm text-rose-600">{errors.description}</p>
                 ) : (
                   <p className="mt-1.5 text-xs text-slate-500">
-                    Include interview process, fee mentions, or payment instructions if present.
+                    {hasExtractedDocText
+                      ? 'Manual description entry is optional because your uploaded PDF text is ready for analysis. Edit above if needed.'
+                      : 'Include interview process, fee mentions, or payment instructions if present.'}
                   </p>
                 )}
               </div>
@@ -824,6 +1014,7 @@ export default function AnalyzePage() {
                 setForm(INITIAL_FORM)
                 setErrors({})
                 setSubmitError(null)
+                handleClearUploadedDoc()
               }}
               className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 disabled:opacity-60"
             >
@@ -832,6 +1023,7 @@ export default function AnalyzePage() {
             <div className="sm:w-56">
               <SubmitButton
                 loading={submitting}
+                disabled={submitting || extractingDoc}
                 loadingLabel="Running ML & rule checks…"
               >
                 <ScanSearch className="h-4 w-4" aria-hidden="true" />

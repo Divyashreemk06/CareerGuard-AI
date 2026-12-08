@@ -97,6 +97,7 @@ class AnalysisCreateRequest(StrictRequestModel):
     contact_phone: OptionalTrimmedStr = Field(default=None, max_length=30)
     posting_url: OptionalHttpUrl = None
     description: RequiredTrimmedStr = Field(min_length=30, max_length=10000)
+    extracted_text: OptionalTrimmedStr = Field(default=None, max_length=10000)
     company_profile: OptionalTrimmedStr = Field(default=None, max_length=5000)
     requirements: OptionalTrimmedStr = Field(default=None, max_length=5000)
     benefits: OptionalTrimmedStr = Field(default=None, max_length=5000)
@@ -107,6 +108,20 @@ class AnalysisCreateRequest(StrictRequestModel):
     required_education: OptionalTrimmedStr = Field(default=None, max_length=200)
     required_experience: OptionalTrimmedStr = Field(default=None, max_length=200)
     save_to_history: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def populate_description_from_extracted_text(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        desc = data.get("description")
+        extracted = data.get("extracted_text")
+        has_manual_desc = isinstance(desc, str) and bool(desc.strip())
+        if not has_manual_desc and isinstance(extracted, str) and extracted.strip():
+            merged = dict(data)
+            merged["description"] = extracted
+            return merged
+        return data
 
     @field_validator("posting_url")
     @classmethod
@@ -136,12 +151,24 @@ class AnalysisResponse(BaseModel):
     created_at: datetime
 
 
+class ExtractedPostingFieldsSchema(BaseModel):
+    posting_type: PostingType | None = None
+    job_title: str | None = Field(default=None, max_length=200)
+    company_name: str | None = Field(default=None, max_length=200)
+    location: str | None = Field(default=None, max_length=200)
+    salary_text: str | None = Field(default=None, max_length=100)
+    contact_email: str | None = Field(default=None, max_length=254)
+    contact_phone: str | None = Field(default=None, max_length=30)
+    posting_url: str | None = Field(default=None, max_length=2048)
+
+
 class PostingDocumentExtractResponse(BaseModel):
     file_name: str
     file_type: str
     extraction_status: str
     extraction_note: str | None = None
     extracted_text: str | None = None
+    extracted_fields: ExtractedPostingFieldsSchema | None = None
 
 
 class AnalysisSummaryResponse(BaseModel):

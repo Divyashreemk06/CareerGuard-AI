@@ -1,4 +1,4 @@
-import { apiRequest } from './api'
+import { apiRequest, apiUploadWithProgress } from './api'
 
 // POST /analyses (API_CONTRACT.md §3.5)
 export function createAnalysis(payload) {
@@ -6,10 +6,10 @@ export function createAnalysis(payload) {
 }
 
 // POST /analyses/extract-document
-export function extractPostingDocument(file) {
+export function extractPostingDocument(file, { onProgress, signal } = {}) {
   const formData = new FormData()
   formData.append('file', file)
-  return apiRequest('/analyses/extract-document', { method: 'POST', body: formData })
+  return apiUploadWithProgress('/analyses/extract-document', formData, { onProgress, signal })
 }
 
 // GET /analyses (API_CONTRACT.md §3.6)

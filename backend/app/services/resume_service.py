@@ -249,6 +249,144 @@ def extract_posting_document_text(
     return display_name, ext, truncated, status, note
 
 
+def _first_nonempty_group(pattern: re.Pattern[str], text: str, max_len: int) -> str | None:
+    match = pattern.search(text)
+    if not match:
+        return None
+    raw = next((g for g in match.groups() if g and g.strip()), None)
+    if not raw:
+        return None
+    cleaned = " ".join(raw.split()).strip(" -:;,.")
+    if len(cleaned) < 2:
+        return None
+    return cleaned[:max_len]
+
+
+def extract_posting_document_fields(text: str | None) -> dict[str, Any] | None:
+    """Heuristically extract structured posting fields from document text without altering raw text."""
+    if not text or not text.strip():
+        return None
+
+    normalized = text.replace("\r\n", "\n").strip()
+
+    job_title = (
+        _first_nonempty_group(
+            re.compile(
+                r"(?im)^(?:job\s*title|role|position(?:\s*title)?|designation|internship\s*role)\s*[:\-]\s*([^\n]+)$"
+            ),
+            normalized,
+            200,
+        )
+        or _first_nonempty_group(
+            re.compile(
+                r"(?i)\b(?:offer\s+you\s+the\s+(?:position|role)|selected\s+for\s+the\s+(?:position|role)|appointed\s+as)\s+(?:of\s+)?([A-Za-z0-9][A-Za-z0-9 /&+()-]{2,120}?)(?=\s+(?:at|with|in|from|effective|on)\b|[.,;\n]|$)"
+            ),
+            normalized,
+            200,
+        )
+        or _first_nonempty_group(
+            re.compile(
+                r"(?im)^subject\s*[:\-]\s*(?:offer\s*(?:letter|of\s*employment)|internship\s*offer)\s*[-–:]\s*([^\n]+)$"
+            ),
+            normalized,
+            200,
+        )
+    )
+    if job_title and len(job_title) < 3:
+        job_title = None
+
+    company_name = (
+        _first_nonempty_group(
+            re.compile(
+                r"(?im)^(?:company(?:\s*name)?|organization|employer)\s*[:\-]\s*([^\n]+)$"
+            ),
+            normalized,
+            200,
+        )
+        or _first_nonempty_group(
+            re.compile(
+                r"(?i)\b(?:welcome\s+to|join)\s+([A-Z][A-Za-z0-9&.,' -]{2,100}?)(?=\s+(?:as\s+a|as\s+an|team|family)\b|[!.,;\n]|$)"
+            ),
+            normalized,
+            200,
+        )
+        or _first_nonempty_group(
+            re.compile(
+                r"(?im)^([A-Z][A-Za-z0-9&.,' -]{2,80}?\s+(?:Pvt\.?\s*Ltd\.?|Private\s+Limited|Limited|Ltd\.?|Inc\.?|LLC|LLP|Technologies|Solutions|Systems|Labs|Corp\.?))\s*$"
+            ),
+            normalized,
+            200,
+        )
+    )
+
+    location = (
+        _first_nonempty_group(
+            re.compile(
+                r"(?im)^(?:work\s*location|job\s*location|office\s*location|location|work\s*mode|place\s*of\s*posting)\s*[:\-]\s*([^\n]+)$"
+            ),
+            normalized,
+            200,
+        )
+        or _first_nonempty_group(
+            re.compile(
+                r"(?i)\b(Remote\s*\([^)\n]{2,40}\)|Work\s+from\s+Home|Hybrid\s*[-–:]\s*[A-Z][A-Za-z\s,]{2,40})\b"
+            ),
+            normalized,
+            200,
+        )
+    )
+
+    salary_text = (
+        _first_nonempty_group(
+            re.compile(
+                r"(?im)^(?:salary(?:\s*range)?|monthly\s*stipend|stipend|compensation|package|ctc|remuneration|pay)\s*[:\-]\s*([^\n]+)$"
+            ),
+            normalized,
+            100,
+        )
+        or _first_nonempty_group(
+            re.compile(
+                r"(?i)((?:₹|Rs\.?|INR|\$|USD|EUR|£)\s?\d[\d,]*(?:\s*(?:-|to|–)\s*(?:₹|Rs\.?|INR|\$|USD|EUR|£)?\s?\d[\d,]*)?(?:\s*(?:per\s*(?:month|annum|year|week|hour)|/\s*(?:month|mo|year|yr|annum)|LPA|CTC|p\.a\.|pm))?)"
+            ),
+            normalized,
+            100,
+        )
+    )
+
+    email_match = re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", normalized)
+    contact_email = email_match.group(0)[:254] if email_match else None
+
+    phone_match = re.search(
+        r"(?im)(?:phone|mobile|whatsapp|contact(?:\s*(?:no|number))?|tel)\s*[:\-]\s*(\+?[0-9][0-9\s\-()]{6,22})",
+        normalized,
+    )
+    contact_phone = " ".join(phone_match.group(1).split())[:30] if phone_match else None
+
+    url_match = re.search(r"https?://[^\s<>\"')\]]+", normalized)
+    posting_url = url_match.group(0).rstrip(".,;")[:2048] if url_match else None
+
+    posting_type: str | None = None
+    title_or_head = f"{job_title or ''}\n{normalized[:500]}"
+    if re.search(r"(?i)\b(?:intern|internship|stipend)\b", title_or_head):
+        posting_type = "internship"
+    elif job_title:
+        posting_type = "job"
+
+    extracted = {
+        "posting_type": posting_type,
+        "job_title": job_title,
+        "company_name": company_name,
+        "location": location,
+        "salary_text": salary_text,
+        "contact_email": contact_email,
+        "contact_phone": contact_phone,
+        "posting_url": posting_url,
+    }
+    if not any(v is not None for v in extracted.values()):
+        return None
+    return extracted
+
+
 def _is_missing_resumes_table_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     code = str(getattr(exc, "code", "") or "").upper()

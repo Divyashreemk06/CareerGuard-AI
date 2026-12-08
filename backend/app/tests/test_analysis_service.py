@@ -682,3 +682,205 @@ def test_ml_risk_score_aliases_fake_probability_and_marks_uncalibrated() -> None
     )
     assert legacy_summary.ml_risk_score == 0.33
     assert legacy_summary.is_calibrated_probability is False
+
+
+def _make_text_pdf_bytes(lines: list[str] | None = None) -> bytes:
+    """Build a valid minimal PDF containing selectable text lines, or a blank page when None."""
+    import io
+    from pypdf import PdfWriter
+
+    if lines is None:
+        writer = PdfWriter()
+        writer.add_blank_page(width=300, height=300)
+        buf = io.BytesIO()
+        writer.write(buf)
+        return buf.getvalue()
+
+    commands = [b"BT", b"/F1 11 Tf", b"72 740 Td"]
+    for idx, line in enumerate(lines):
+        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        if idx > 0:
+            commands.append(b"0 -16 Td")
+        commands.append(f"({escaped}) Tj".encode("latin-1", errors="ignore"))
+    commands.append(b"ET")
+    stream = b"\n".join(commands)
+
+    objects = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+        b"4 0 obj << /Length " + str(len(stream)).encode("ascii") + b" >> stream\n" + stream + b"\nendstream endobj\n",
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+    ]
+    out = io.BytesIO()
+    out.write(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(out.tell())
+        out.write(obj)
+    xref_pos = out.tell()
+    out.write(f"xref\n0 {len(offsets)}\n".encode("ascii"))
+    out.write(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.write(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.write(
+        f"trailer << /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    return out.getvalue()
+
+
+def test_pdf_extraction_populates_structured_fields_and_runs_genuine_and_fraud_analysis(
+    tmp_path: Path,
+) -> None:
+    genuine_pdf = _make_text_pdf_bytes(
+        [
+            "Job Title: Software Engineer Intern",
+            "Company Name: Verified Cloud Pvt Ltd",
+            "Location: Bengaluru, Karnataka",
+            "Monthly Stipend: INR 30,000 per month",
+            "Work alongside backend engineering mentors on FastAPI services and automated tests.",
+            "Candidates never pay any application or registration fee at any stage.",
+        ]
+    )
+    fraud_pdf = _make_text_pdf_bytes(
+        [
+            "Job Title: Remote Data Entry Executive",
+            "Company Name: QuickCash Global",
+            "Location: Remote",
+            "Salary: Rs. 50,000 per month",
+            "Direct selection without interview. Pay registration fee Rs 1999 via UPI.",
+            "Send Aadhaar copy and OTP on WhatsApp +91 9876543210 to hr.quickcash@gmail.com.",
+        ]
+    )
+    blank_pdf = _make_text_pdf_bytes(None)
+
+    app = create_app(
+        Settings(
+            supabase_url="https://example.supabase.co",
+            supabase_service_role_key="service-role-placeholder",
+            supabase_jwt_secret="test-jwt-secret-key-with-at-least-32-chars",
+            model_path=str(tmp_path / "missing_m.pkl"),
+            model_threshold_path=str(tmp_path / "missing_t.pkl"),
+            model_metadata_path=str(tmp_path / "missing_meta.json"),
+        )
+    )
+    user_id = uuid4()
+    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+        id=user_id,
+        email="student@example.com",
+        role=UserRole.USER,
+        full_name="Test Student",
+        college=None,
+        created_at=datetime.now(timezone.utc),
+    )
+
+    with TestClient(app) as client:
+        # 1. Genuine offer PDF extraction
+        g_resp = client.post(
+            "/api/v1/analyses/extract-document",
+            files={"file": ("genuine_offer.pdf", genuine_pdf, "application/pdf")},
+        )
+        assert g_resp.status_code == 200
+        g_body = g_resp.json()
+        assert g_body["file_type"] == "pdf"
+        assert g_body["extraction_status"] == "completed"
+        assert g_body["extracted_fields"]["job_title"] == "Software Engineer Intern"
+        assert g_body["extracted_fields"]["company_name"] == "Verified Cloud Pvt Ltd"
+        assert g_body["extracted_fields"]["location"] == "Bengaluru, Karnataka"
+        assert g_body["extracted_fields"]["salary_text"] == "INR 30,000 per month"
+        assert g_body["extracted_fields"]["posting_type"] == "internship"
+
+        # 2. Fraudulent offer PDF extraction
+        f_resp = client.post(
+            "/api/v1/analyses/extract-document",
+            files={"file": ("fraud_offer.pdf", fraud_pdf, "application/pdf")},
+        )
+        assert f_resp.status_code == 200
+        f_body = f_resp.json()
+        assert f_body["extraction_status"] == "completed"
+        assert f_body["extracted_fields"]["job_title"] == "Remote Data Entry Executive"
+        assert f_body["extracted_fields"]["company_name"] == "QuickCash Global"
+        assert f_body["extracted_fields"]["location"] == "Remote"
+        assert f_body["extracted_fields"]["salary_text"] == "Rs. 50,000 per month"
+        assert f_body["extracted_fields"]["contact_email"] == "hr.quickcash@gmail.com"
+
+        # 3. Scanned / empty PDF returns scanned_or_empty with no extracted fields
+        b_resp = client.post(
+            "/api/v1/analyses/extract-document",
+            files={"file": ("scanned.pdf", blank_pdf, "application/pdf")},
+        )
+        assert b_resp.status_code == 200
+        b_body = b_resp.json()
+        assert b_body["extraction_status"] == "scanned_or_empty"
+        assert b_body["extracted_text"] is None
+        assert b_body["extracted_fields"] is None
+
+        # 4. Invalid file type, MIME mismatch, corrupted PDF, and oversized file return 422
+        assert (
+            client.post(
+                "/api/v1/analyses/extract-document",
+                files={"file": ("payload.exe", b"MZ\x90\x00", "application/octet-stream")},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/analyses/extract-document",
+                files={"file": ("spoof.pdf", genuine_pdf, "text/plain")},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/analyses/extract-document",
+                files={"file": ("bad.pdf", b"%PDF-1.4 broken-corrupt", "application/pdf")},
+            ).status_code
+            == 422
+        )
+        oversized = b"%PDF-1.4 " + (b"A" * (5 * 1024 * 1024 + 64))
+        assert (
+            client.post(
+                "/api/v1/analyses/extract-document",
+                files={"file": ("huge.pdf", oversized, "application/pdf")},
+            ).status_code
+            == 422
+        )
+
+    # 5. AnalysisCreateRequest accepts extracted_text when manual description is omitted
+    #    and runs genuine vs fraudulent extracted PDF text through AnalysisService
+    repo = _InMemoryAnalysisRepo()
+    genuine_ml = _FakeMLService(loaded=True, label=MlLabel.LEGITIMATE, probability=0.08)
+    genuine_svc = AnalysisService(repo, genuine_ml, RulesService(), get_settings())
+    g_req = AnalysisCreateRequest(
+        posting_type=PostingType(g_body["extracted_fields"]["posting_type"]),
+        job_title=g_body["extracted_fields"]["job_title"],
+        company_name=g_body["extracted_fields"]["company_name"],
+        location=g_body["extracted_fields"]["location"],
+        salary_text=g_body["extracted_fields"]["salary_text"],
+        description="",
+        extracted_text=g_body["extracted_text"],
+    )
+    g_analysis = genuine_svc.create_analysis(user_id, g_req)
+    assert g_analysis.risk_level == RiskLevel.LOW
+    assert g_analysis.red_flags == []
+
+    fraud_ml = _FakeMLService(loaded=True, label=MlLabel.FAKE, probability=0.92)
+    fraud_svc = AnalysisService(repo, fraud_ml, RulesService(), get_settings())
+    f_req = AnalysisCreateRequest(
+        posting_type=PostingType(f_body["extracted_fields"]["posting_type"]),
+        job_title=f_body["extracted_fields"]["job_title"],
+        company_name=f_body["extracted_fields"]["company_name"],
+        location=f_body["extracted_fields"]["location"],
+        salary_text=f_body["extracted_fields"]["salary_text"],
+        contact_email=f_body["extracted_fields"]["contact_email"],
+        contact_phone=f_body["extracted_fields"]["contact_phone"],
+        description="",
+        extracted_text=f_body["extracted_text"],
+    )
+    f_analysis = fraud_svc.create_analysis(user_id, f_req)
+    assert f_analysis.risk_level == RiskLevel.HIGH
+    flag_codes = {flag.code for flag in f_analysis.red_flags}
+    assert RedFlagCode.UPFRONT_FEE_REQUESTED in flag_codes
+    assert RedFlagCode.SENSITIVE_DOCUMENTS_REQUESTED in flag_codes

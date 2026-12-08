@@ -12,6 +12,7 @@ from app.schemas.analysis import (
     AnalysisResponse,
     AnalysisSummaryResponse,
     ExplanationRetryResponse,
+    ExtractedPostingFieldsSchema,
     FeedbackSchema,
     FeedbackUpsertRequest,
     PostingDocumentExtractResponse,
@@ -20,7 +21,7 @@ from app.schemas.common import PaginatedResponse, PostingType, RiskLevel
 from app.schemas.notification import NotificationCategory
 from app.services.analysis_service import AnalysisService
 from app.services.notification_service import NotificationService
-from app.services.resume_service import extract_posting_document_text
+from app.services.resume_service import extract_posting_document_fields, extract_posting_document_text
 
 router = APIRouter(prefix="/analyses", tags=["Analyses"])
 
@@ -52,12 +53,20 @@ async def extract_posting_document(
             max_chars=10_000,
         )
     )
+    extracted_fields_data = (
+        extract_posting_document_fields(extracted_text) if extracted_text else None
+    )
     return PostingDocumentExtractResponse(
         file_name=file_name,
         file_type=file_type,
         extraction_status=extraction_status.value,
         extraction_note=extraction_note,
         extracted_text=extracted_text,
+        extracted_fields=(
+            ExtractedPostingFieldsSchema(**extracted_fields_data)
+            if extracted_fields_data
+            else None
+        ),
     )
 
 
