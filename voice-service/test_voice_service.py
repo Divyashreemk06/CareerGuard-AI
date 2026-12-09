@@ -200,6 +200,46 @@ class VoiceServiceSecurityTests(unittest.TestCase):
         spec.loader.exec_module(module)
         self.assertEqual(module.LOCAL_ENV_PATH, bot_path.with_name(".env"))
         self.assertTrue(callable(module.bot))
+        self.assertFalse(module.transport_params["webrtc"]().video_out_enabled)
+
+    def test_audio_pipeline_diagnostics_counts_inbound_and_outbound_audio(self) -> None:
+        import asyncio
+        import importlib.util
+        from pathlib import Path
+        from pipecat.frames.frames import InputAudioRawFrame, TTSAudioRawFrame, TTSStartedFrame, TTSStoppedFrame
+        from pipecat.processors.frame_processor import FrameDirection
+
+        bot_path = Path(__file__).resolve().with_name("bot-gemini.py")
+        spec = importlib.util.spec_from_file_location("bot_gemini_diag_check", bot_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        inbound = module.AudioPipelineDiagnostics("inbound")
+        outbound = module.AudioPipelineDiagnostics("outbound")
+
+        async def _noop_push(frame, direction=FrameDirection.DOWNSTREAM):
+            return None
+
+        inbound.push_frame = _noop_push
+        outbound.push_frame = _noop_push
+
+        async def _run():
+            await inbound.process_frame(
+                InputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=16000, num_channels=1),
+                FrameDirection.DOWNSTREAM,
+            )
+            await outbound.process_frame(TTSStartedFrame(), FrameDirection.DOWNSTREAM)
+            await outbound.process_frame(
+                TTSAudioRawFrame(audio=b"\x02\x00" * 240, sample_rate=24000, num_channels=1),
+                FrameDirection.DOWNSTREAM,
+            )
+            await outbound.process_frame(TTSStoppedFrame(), FrameDirection.DOWNSTREAM)
+
+        asyncio.run(_run())
+        self.assertEqual(inbound.audio_frames, 1)
+        self.assertEqual(inbound.audio_bytes, 320)
+        self.assertEqual(outbound.audio_frames, 1)
+        self.assertEqual(outbound.audio_bytes, 480)
 
     def test_ice_server_url_normalization_and_quoted_json_recovery(self) -> None:
         self.assertEqual(

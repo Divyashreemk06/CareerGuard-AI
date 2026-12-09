@@ -371,4 +371,109 @@ describe('VoiceAssistant', () => {
       iceConfig: { iceServers: expectedClean },
     })
   })
+
+  it('recovers missing mic sender track via getUserMedia and attaches remote receiver audio', async () => {
+    const user = userEvent.setup()
+    const micTrack = { kind: 'audio', readyState: 'live', enabled: true, muted: false, stop: vi.fn() }
+    const botTrack = { kind: 'audio', readyState: 'live', enabled: true, muted: false }
+    const replaceTrack = vi.fn(async (track) => {
+      sender.track = track
+    })
+    const sender = { track: null, replaceTrack }
+    const mockPc = {
+      getSenders: () => [sender],
+      getReceivers: () => [{ track: botTrack }],
+      getTransceivers: () => [{ mid: '0', sender, receiver: { track: botTrack } }],
+      addEventListener: vi.fn(),
+      getStats: vi.fn(async () => new Map()),
+    }
+
+    const originalMediaDevices = navigator.mediaDevices
+    const originalMediaStream = globalThis.MediaStream
+    const getUserMediaMock = vi.fn(async () => ({
+      getAudioTracks: () => [micTrack],
+      getTracks: () => [micTrack],
+    }))
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: getUserMediaMock },
+    })
+    globalThis.MediaStream = class MockMediaStream {
+      constructor(tracks) {
+        this._tracks = tracks
+      }
+      getAudioTracks() {
+        return this._tracks
+      }
+    }
+
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+    nextConnectImpl = async (client) => {
+      mockTransportInstances[0].pc = mockPc
+      client.connected = true
+      client.options?.callbacks?.onConnected?.()
+      return {}
+    }
+
+    try {
+      render(<VoiceAssistant />)
+      await user.click(screen.getByRole('button', { name: /open voice assistant/i }))
+      await user.click(screen.getByRole('button', { name: /start conversation/i }))
+
+      expect(await screen.findByText('Connected')).toBeInTheDocument()
+      expect(getUserMediaMock).toHaveBeenCalledWith({ audio: true })
+      expect(replaceTrack).toHaveBeenCalledWith(micTrack)
+      expect(playSpy).toHaveBeenCalled()
+    } finally {
+      playSpy.mockRestore()
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: originalMediaDevices,
+      })
+      globalThis.MediaStream = originalMediaStream
+    }
+  })
+
+  it('does not show Listening when WebRTC audio sender has no live microphone track', async () => {
+    const user = userEvent.setup()
+    const sender = { track: null, replaceTrack: vi.fn(async () => {}) }
+    const mockPc = {
+      getSenders: () => [sender],
+      getReceivers: () => [],
+      getTransceivers: () => [{ mid: '0', sender }],
+      addEventListener: vi.fn(),
+    }
+
+    const originalMediaDevices = navigator.mediaDevices
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn(async () => {
+          throw new DOMException('Permission denied', 'NotAllowedError')
+        }),
+      },
+    })
+
+    nextConnectImpl = async (client) => {
+      mockTransportInstances[0].pc = mockPc
+      client.connected = true
+      client.options?.callbacks?.onConnected?.()
+      return {}
+    }
+
+    try {
+      render(<VoiceAssistant />)
+      await user.click(screen.getByRole('button', { name: /open voice assistant/i }))
+      await user.click(screen.getByRole('button', { name: /start conversation/i }))
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(/microphone permission was denied/i)
+      expect(screen.queryByText('Listening')).not.toBeInTheDocument()
+      expect(screen.getByText('Connection failed')).toBeInTheDocument()
+    } finally {
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: originalMediaDevices,
+      })
+    }
+  })
 })

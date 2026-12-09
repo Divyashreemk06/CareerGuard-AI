@@ -6,6 +6,7 @@
 
 """CareerGuard AI — Pipecat Gemini Live Voice Agent."""
 
+import asyncio
 import os
 from pathlib import Path
 import sys
@@ -17,10 +18,21 @@ from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    ErrorFrame,
     Frame,
+    InputAudioRawFrame,
+    LLMContextFrame,
     LLMRunFrame,
+    OutputAudioRawFrame,
     OutputImageRawFrame,
     SpriteFrame,
+    TTSAudioRawFrame,
+    TTSStartedFrame,
+    TTSStoppedFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -42,6 +54,11 @@ from auth import configure_runner_security, resolve_voice_ice_servers, validate_
 LOCAL_ENV_PATH = Path(__file__).resolve().with_name(".env")
 load_dotenv(dotenv_path=LOCAL_ENV_PATH, override=False)
 
+def _is_webrtc_video_out_enabled() -> bool:
+    """Keep CPU-heavy 1024x576 WebRTC video disabled unless explicitly enabled."""
+    return os.getenv("VOICE_VIDEO_OUT_ENABLED", "false").strip().lower() == "true"
+
+
 # We use lambdas to defer transport parameter creation until the transport
 # type is selected at runtime.
 transport_params = {
@@ -55,7 +72,7 @@ transport_params = {
     "webrtc": lambda: TransportParams(
         audio_in_enabled=True,
         audio_out_enabled=True,
-        video_out_enabled=True,
+        video_out_enabled=_is_webrtc_video_out_enabled(),
         video_out_width=1024,
         video_out_height=576,
     ),
@@ -82,20 +99,86 @@ talking_frame = SpriteFrame(images=sprites)
 class TalkingAnimation(FrameProcessor):
     """Manages the bot's visual animation states."""
 
-    def __init__(self):
+    def __init__(self, enabled: bool = True):
         super().__init__()
+        self._enabled = enabled
         self._is_talking = False
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, BotStartedSpeakingFrame):
-            if not self._is_talking:
-                await self.push_frame(talking_frame)
-                self._is_talking = True
-        elif isinstance(frame, BotStoppedSpeakingFrame):
-            await self.push_frame(quiet_frame)
-            self._is_talking = False
+        if self._enabled:
+            if isinstance(frame, BotStartedSpeakingFrame):
+                if not self._is_talking:
+                    await self.push_frame(talking_frame)
+                    self._is_talking = True
+            elif isinstance(frame, BotStoppedSpeakingFrame):
+                await self.push_frame(quiet_frame)
+                self._is_talking = False
+
+        await self.push_frame(frame, direction)
+
+
+class AudioPipelineDiagnostics(FrameProcessor):
+    """Logs non-sensitive frame counts and rates at inbound/outbound audio stages."""
+
+    def __init__(self, stage: str):
+        super().__init__()
+        self._stage = stage
+        self.audio_frames = 0
+        self.audio_bytes = 0
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, InputAudioRawFrame):
+            self.audio_frames += 1
+            self.audio_bytes += len(frame.audio)
+            if self.audio_frames == 1 or self.audio_frames % 100 == 0:
+                logger.info(
+                    "[VoiceDiag:{}] inbound mic audio frames={} total_bytes={} rate={}Hz ch={}",
+                    self._stage,
+                    self.audio_frames,
+                    self.audio_bytes,
+                    frame.sample_rate,
+                    frame.num_channels,
+                )
+        elif isinstance(frame, (TTSAudioRawFrame, OutputAudioRawFrame)):
+            self.audio_frames += 1
+            self.audio_bytes += len(frame.audio)
+            if self.audio_frames == 1 or self.audio_frames % 50 == 0:
+                logger.info(
+                    "[VoiceDiag:{}] outbound bot audio chunks={} total_bytes={} rate={}Hz",
+                    self._stage,
+                    self.audio_frames,
+                    self.audio_bytes,
+                    frame.sample_rate,
+                )
+        elif isinstance(frame, TTSStartedFrame):
+            logger.info("[VoiceDiag:{}] Gemini started emitting TTS audio", self._stage)
+        elif isinstance(frame, TTSStoppedFrame):
+            logger.info(
+                "[VoiceDiag:{}] Gemini stopped emitting TTS audio (chunks={} total_bytes={})",
+                self._stage,
+                self.audio_frames,
+                self.audio_bytes,
+            )
+        elif isinstance(frame, (BotStartedSpeakingFrame, BotStoppedSpeakingFrame)):
+            logger.info("[VoiceDiag:{}] {}", self._stage, type(frame).__name__)
+        elif isinstance(
+            frame,
+            (
+                VADUserStartedSpeakingFrame,
+                VADUserStoppedSpeakingFrame,
+                UserStartedSpeakingFrame,
+                UserStoppedSpeakingFrame,
+            ),
+        ):
+            logger.info("[VoiceDiag:{}] {}", self._stage, type(frame).__name__)
+        elif isinstance(frame, LLMContextFrame):
+            logger.info("[VoiceDiag:{}] LLMContextFrame forwarded to Gemini", self._stage)
+        elif isinstance(frame, ErrorFrame):
+            logger.error("[VoiceDiag:{}] pipeline ErrorFrame: {}", self._stage, frame.error)
 
         await self.push_frame(frame, direction)
 
@@ -129,13 +212,18 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         ),
     )
 
-    ta = TalkingAnimation()
+    video_out_enabled = bool(getattr(getattr(transport, "_params", None), "video_out_enabled", False))
+    ta = TalkingAnimation(enabled=video_out_enabled)
+    inbound_diag = AudioPipelineDiagnostics("inbound")
+    outbound_diag = AudioPipelineDiagnostics("outbound")
 
     pipeline = Pipeline(
         [
             transport.input(),
+            inbound_diag,
             user_aggregator,
             llm,
+            outbound_diag,
             ta,
             transport.output(),
             assistant_aggregator,
@@ -151,13 +239,22 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
     )
 
-    await worker.queue_frame(quiet_frame)
+    if video_out_enabled:
+        await worker.queue_frame(quiet_frame)
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
     await runner.add_workers(worker)
 
+    greeting_triggered = False
+    watchdog_task: asyncio.Task[None] | None = None
+
     @worker.rtvi.event_handler("on_client_ready")
     async def on_client_ready(rtvi):
+        nonlocal greeting_triggered
+        if greeting_triggered:
+            return
+        greeting_triggered = True
+        logger.info("[VoiceDiag:greeting] RTVI on_client_ready received; queuing initial greeting LLMRunFrame")
         context.add_message(
             {
                 "role": "developer",
@@ -171,11 +268,35 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
-        logger.info("Voice client connected")
+        nonlocal watchdog_task
+        logger.info(
+            "Voice client connected (video_out_enabled={}, audio_in_enabled=True, audio_out_enabled=True)",
+            video_out_enabled,
+        )
+
+        async def _check_inbound_audio():
+            await asyncio.sleep(5.0)
+            if inbound_diag.audio_frames == 0:
+                logger.warning(
+                    "[VoiceDiag:inbound] No incoming microphone audio frames received within 5s of connection."
+                )
+            if outbound_diag.audio_frames == 0:
+                logger.warning(
+                    "[VoiceDiag:outbound] No outgoing Gemini audio chunks generated within 5s of connection (greeting_triggered={}).",
+                    greeting_triggered,
+                )
+
+        watchdog_task = asyncio.create_task(_check_inbound_audio())
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
-        logger.info("Voice client disconnected")
+        if watchdog_task and not watchdog_task.done():
+            watchdog_task.cancel()
+        logger.info(
+            "Voice client disconnected (inbound_frames={}, outbound_chunks={})",
+            inbound_diag.audio_frames,
+            outbound_diag.audio_frames,
+        )
         await runner.cancel()
 
     try:

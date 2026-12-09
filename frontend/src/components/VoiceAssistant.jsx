@@ -285,6 +285,8 @@ export default function VoiceAssistant() {
   const botAudioRef = useRef(null)
   const clientRef = useRef(null)
   const sessionIdRef = useRef(null)
+  const fallbackMicStreamRef = useRef(null)
+  const diagTimerRef = useRef(null)
   const accessTokenRef = useRef(accessToken)
   accessTokenRef.current = accessToken
   const attemptRef = useRef(0)
@@ -303,14 +305,110 @@ export default function VoiceAssistant() {
       audioEl.srcObject && typeof audioEl.srcObject.getAudioTracks === 'function'
         ? audioEl.srcObject.getAudioTracks()
         : []
-    if (existingTracks.some((t) => t === track)) return
+    if (existingTracks.some((t) => t === track)) {
+      if (audioEl.paused && typeof audioEl.play === 'function') {
+        void Promise.resolve(audioEl.play()).catch(() => {
+          if (mountedRef.current) setAudioBlocked(true)
+        })
+      }
+      return
+    }
+    audioEl.muted = false
+    audioEl.volume = 1
     audioEl.srcObject = new MediaStream([track])
+    console.info('[VoiceDiag] Attached remote bot audio track', {
+      readyState: track.readyState,
+      enabled: track.enabled,
+      muted: track.muted,
+    })
     const playPromise = audioEl.play?.()
     if (playPromise && typeof playPromise.catch === 'function') {
-      playPromise.catch(() => {
-        if (mountedRef.current) setAudioBlocked(true)
-      })
+      playPromise
+        .then(() => {
+          if (mountedRef.current) setAudioBlocked(false)
+        })
+        .catch((err) => {
+          console.warn('[VoiceDiag] Assistant audio play() blocked by browser:', err?.name || 'Error')
+          if (mountedRef.current) setAudioBlocked(true)
+        })
     }
+  }, [])
+
+  const syncRemoteAudioFromPeer = useCallback(
+    (client, transport) => {
+      const botAudio = client?.tracks?.()?.bot?.audio
+      if (botAudio) {
+        attachAudioTrack(botAudio)
+        return true
+      }
+      const pc = transport?.pc
+      if (pc && typeof pc.getReceivers === 'function') {
+        const audioReceiver = pc.getReceivers().find((r) => r?.track?.kind === 'audio')
+        if (audioReceiver?.track) {
+          attachAudioTrack(audioReceiver.track)
+          return true
+        }
+      }
+      return false
+    },
+    [attachAudioTrack],
+  )
+
+  const verifyAndEnsureMicTrack = useCallback(async (client, transport) => {
+    const pc = transport?.pc
+    if (!pc || typeof pc.getSenders !== 'function') {
+      return { verified: true, micEnabled: Boolean(client?.isMicEnabled) }
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+      try {
+        const perm = await navigator.permissions.query({ name: 'microphone' })
+        console.info('[VoiceDiag] Browser microphone permission state:', perm.state)
+        if (perm.state === 'denied') {
+          throw new Error('Microphone permission was denied.')
+        }
+      } catch (permErr) {
+        if (String(permErr?.message || '').toLowerCase().includes('denied')) {
+          throw permErr
+        }
+      }
+    }
+
+    const transceivers = typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : []
+    const audioSender =
+      pc.getSenders().find((s) => s?.track?.kind === 'audio') ||
+      transceivers.find(
+        (t) => t?.mid === '0' || t?.sender?.track?.kind === 'audio' || t?.receiver?.track?.kind === 'audio',
+      )?.sender ||
+      null
+
+    let micTrack = client?.tracks?.()?.local?.audio || audioSender?.track || null
+
+    if ((!micTrack || micTrack.readyState !== 'live') && typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+      console.warn('[VoiceDiag] Transport local audio track unavailable; acquiring track via getUserMedia')
+      const fallbackStream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      fallbackMicStreamRef.current = fallbackStream
+      micTrack = fallbackStream.getAudioTracks()[0] || null
+    }
+
+    if (!micTrack || micTrack.readyState !== 'live') {
+      throw new Error('No microphone audio track is active for this session.')
+    }
+
+    micTrack.enabled = true
+    if (audioSender && audioSender.track !== micTrack && typeof audioSender.replaceTrack === 'function') {
+      await audioSender.replaceTrack(micTrack)
+      console.info('[VoiceDiag] Attached live microphone track to WebRTC audio sender')
+    }
+
+    console.info('[VoiceDiag] Local microphone track verified', {
+      readyState: micTrack.readyState,
+      enabled: micTrack.enabled,
+      muted: micTrack.muted,
+      senderAttached: Boolean(audioSender?.track || micTrack),
+    })
+
+    return { verified: true, micEnabled: micTrack.enabled }
   }, [])
 
   const clearAudioElement = useCallback(() => {
@@ -337,6 +435,14 @@ export default function VoiceAssistant() {
 
   const teardownClient = useCallback(async () => {
     attemptRef.current += 1
+    if (diagTimerRef.current) {
+      clearTimeout(diagTimerRef.current)
+      diagTimerRef.current = null
+    }
+    if (fallbackMicStreamRef.current) {
+      fallbackMicStreamRef.current.getTracks().forEach((t) => t.stop())
+      fallbackMicStreamRef.current = null
+    }
     const active = clientRef.current
     const activeSessionId = sessionIdRef.current
     clientRef.current = null
@@ -419,6 +525,7 @@ export default function VoiceAssistant() {
     let client = null
     let webrtcConnected = false
     let hadError = false
+    let peerTrackListenerAttached = false
     let activeBearerToken = (await getValidAccessToken()) ?? accessToken
     if (!activeBearerToken) {
       setError('Sign in to start a voice conversation.')
@@ -427,10 +534,41 @@ export default function VoiceAssistant() {
     }
     accessTokenRef.current = activeBearerToken
 
+    if (botAudioRef.current) {
+      botAudioRef.current.muted = false
+      botAudioRef.current.volume = 1
+    }
+
     try {
       const transport = new SmallWebRTCTransport({
         offerUrlTemplate: VOICE_OFFER_URL_TEMPLATE,
       })
+
+      const ensureConnectedAudioState = async () => {
+        if (!isCurrentAttempt() || hadError || statusRef.current === 'error') return
+        if (transport?.pc && !peerTrackListenerAttached && typeof transport.pc.addEventListener === 'function') {
+          peerTrackListenerAttached = true
+          transport.pc.addEventListener('track', (evt) => {
+            if (evt?.track?.kind === 'audio' && isCurrentAttempt()) {
+              attachAudioTrack(evt.track)
+            }
+          })
+        }
+        try {
+          const micCheck = await verifyAndEnsureMicTrack(client, transport)
+          syncRemoteAudioFromPeer(client, transport)
+          if (!isCurrentAttempt() || hadError || statusRef.current === 'error') return
+          webrtcConnected = true
+          updateStatus('connected')
+          setMicMuted(!micCheck.micEnabled)
+        } catch (audioErr) {
+          if (!isCurrentAttempt()) return
+          hadError = true
+          setError(formatVoiceError(audioErr))
+          updateStatus('error')
+          void client?.disconnect?.().catch(() => {})
+        }
+      }
 
       client = new PipecatClient({
         transport,
@@ -438,19 +576,13 @@ export default function VoiceAssistant() {
         enableCam: false,
         callbacks: {
           onConnected: () => {
-            if (!isCurrentAttempt() || hadError || statusRef.current === 'error') return
-            webrtcConnected = true
-            updateStatus('connected')
-            setMicMuted(!client.isMicEnabled)
-            const remoteAudio = client.tracks?.()?.bot?.audio
-            if (remoteAudio) attachAudioTrack(remoteAudio)
+            void ensureConnectedAudioState()
           },
           onBotReady: () => {
             if (!isCurrentAttempt() || hadError || statusRef.current === 'error') return
-            webrtcConnected = true
-            updateStatus('connected')
-            const remoteAudio = client.tracks?.()?.bot?.audio
-            if (remoteAudio) attachAudioTrack(remoteAudio)
+            console.info('[VoiceDiag] RTVI bot-ready received')
+            syncRemoteAudioFromPeer(client, transport)
+            void ensureConnectedAudioState()
           },
           onDisconnected: () => {
             clearAudioElement()
@@ -466,16 +598,19 @@ export default function VoiceAssistant() {
           },
           onTransportStateChanged: (nextState) => {
             if (!isCurrentAttempt()) return
+            console.info('[VoiceDiag] Transport state:', nextState)
             if ((nextState === 'connected' || nextState === 'ready') && !hadError && statusRef.current !== 'error') {
-              webrtcConnected = true
-              updateStatus('connected')
+              syncRemoteAudioFromPeer(client, transport)
+              void ensureConnectedAudioState()
             } else if (nextState === 'error') {
               hadError = true
               updateStatus('error')
             }
           },
           onBotStartedSpeaking: () => {
-            if (isCurrentAttempt()) setBotSpeaking(true)
+            if (!isCurrentAttempt()) return
+            syncRemoteAudioFromPeer(client, transport)
+            setBotSpeaking(true)
           },
           onBotStoppedSpeaking: () => {
             if (isCurrentAttempt()) setBotSpeaking(false)
@@ -571,16 +706,40 @@ export default function VoiceAssistant() {
         return
       }
 
-      // Only transition to Connected if WebRTC actually connected and no error occurred.
       if (!hadError && statusRef.current !== 'error' && (webrtcConnected || client.connected)) {
-        updateStatus('connected')
-        setMicMuted(!client.isMicEnabled)
+        await ensureConnectedAudioState()
+      }
+
+      if (transport?.pc && typeof transport.pc.getStats === 'function' && isCurrentAttempt()) {
+        diagTimerRef.current = setTimeout(async () => {
+          if (!isCurrentAttempt() || !transport.pc) return
+          try {
+            const stats = await transport.pc.getStats()
+            const summary = {}
+            stats.forEach((report) => {
+              if (report.type === 'outbound-rtp' && report.kind === 'audio') {
+                summary.outboundPackets = report.packetsSent
+                summary.outboundBytes = report.bytesSent
+              } else if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+                summary.inboundPackets = report.packetsReceived
+                summary.inboundBytes = report.bytesReceived
+              }
+            })
+            console.info('[VoiceDiag] WebRTC RTP stats (2s):', summary)
+          } catch {
+            // Ignore getStats errors when closing.
+          }
+        }, 2000)
       }
     } catch (err) {
       const failedSessionId = sessionIdRef.current
       sessionIdRef.current = null
       if (clientRef.current === client) {
         clientRef.current = null
+      }
+      if (fallbackMicStreamRef.current) {
+        fallbackMicStreamRef.current.getTracks().forEach((t) => t.stop())
+        fallbackMicStreamRef.current = null
       }
       await client?.disconnect().catch(() => {})
       releaseBackendSession(failedSessionId, activeBearerToken)
@@ -591,13 +750,26 @@ export default function VoiceAssistant() {
         setBotSpeaking(false)
       }
     }
-  }, [accessToken, attachAudioTrack, clearAudioElement, updateStatus])
+  }, [
+    accessToken,
+    attachAudioTrack,
+    clearAudioElement,
+    releaseBackendSession,
+    syncRemoteAudioFromPeer,
+    updateStatus,
+    verifyAndEnsureMicTrack,
+  ])
 
   function handleToggleMute() {
     const client = clientRef.current
     if (!client || status !== 'connected') return
     const nextEnabled = micMuted
     client.enableMic(nextEnabled)
+    if (fallbackMicStreamRef.current) {
+      fallbackMicStreamRef.current.getAudioTracks().forEach((track) => {
+        track.enabled = nextEnabled
+      })
+    }
     setMicMuted(!nextEnabled)
   }
 
