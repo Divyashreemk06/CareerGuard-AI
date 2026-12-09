@@ -296,3 +296,91 @@ def test_voice_production_fails_closed_when_auth_token_missing(
         )
 
     assert called["count"] == 0
+
+
+def test_voice_start_sanitizes_malformed_ice_ports_and_preserves_metered_turn(
+    tmp_path: Path, monkeypatch
+) -> None:
+    async def _fake_request(method, url, **kwargs):
+        return httpx.Response(
+            200,
+            json={
+                "sessionId": "sess-ice-1",
+                "iceConfig": {
+                    "iceServers": [
+                        {"urls": "stun://stun.relay.metered.ca:80/"},
+                        {
+                            "urls": "turns://global.relay.metered.ca:443/?transport=tcp",
+                            "username": "m-user",
+                            "credential": "m-pass",
+                        },
+                        {
+                            "urls": "turn:global.relay.metered.ca:not_a_port",
+                            "username": "m-user",
+                            "credential": "m-pass",
+                        },
+                        {
+                            "urls": "turn:global.relay.metered.ca:99999?transport=tcp",
+                            "username": "m-user",
+                            "credential": "m-pass",
+                        },
+                    ]
+                },
+            },
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: _FakeAsyncClient(_fake_request))
+
+    user_id = uuid4()
+    app = create_app(_make_settings(tmp_path))
+    app.dependency_overrides[get_current_user] = lambda: _auth_user(user_id)
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/v1/voice/start",
+            json={"transport": "webrtc", "enableDefaultIceServers": True},
+        )
+        assert res.status_code == 200
+        ice_servers = res.json()["iceConfig"]["iceServers"]
+        assert ice_servers == [
+            {"urls": "stun:stun.relay.metered.ca:80"},
+            {
+                "urls": "turns:global.relay.metered.ca:443?transport=tcp",
+                "username": "m-user",
+                "credential": "m-pass",
+            },
+        ]
+
+
+def test_voice_start_falls_back_to_default_stun_when_all_upstream_ice_entries_invalid(
+    tmp_path: Path, monkeypatch
+) -> None:
+    async def _fake_request(method, url, **kwargs):
+        return httpx.Response(
+            200,
+            json={
+                "sessionId": "sess-ice-fallback",
+                "iceConfig": {
+                    "iceServers": [
+                        {"urls": "\"[{\"urls\":\"stun:stun.relay.metered.ca:80\""},
+                        {"urls": "turn:bad.host:port"},
+                    ]
+                },
+            },
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: _FakeAsyncClient(_fake_request))
+
+    user_id = uuid4()
+    app = create_app(_make_settings(tmp_path))
+    app.dependency_overrides[get_current_user] = lambda: _auth_user(user_id)
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/v1/voice/start",
+            json={"transport": "webrtc", "enableDefaultIceServers": True},
+        )
+        assert res.status_code == 200
+        assert res.json()["iceConfig"]["iceServers"] == [
+            {"urls": ["stun:stun.l.google.com:19302"]}
+        ]

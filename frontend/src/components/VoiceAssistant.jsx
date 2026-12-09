@@ -8,6 +8,160 @@ import Alert from './Alert'
 import Spinner from './Spinner'
 
 const VOICE_START_ENDPOINT = `${API_BASE_URL.replace(/\/+$/, '')}/voice/start`
+const DEFAULT_STUN_ICE_SERVERS = [{ urls: ['stun:stun.l.google.com:19302'] }]
+
+function stripWrappingQuotes(value) {
+  let text = value.trim()
+  while (
+    text.length >= 2 &&
+    text[0] === text[text.length - 1] &&
+    (text[0] === '"' || text[0] === "'")
+  ) {
+    text = text.slice(1, -1).trim()
+  }
+  return text
+}
+
+export function normalizeIceServerUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null
+  const candidate = stripWrappingQuotes(rawUrl)
+  if (!candidate) return null
+
+  const schemeMatch = candidate.match(/^(stuns?|turns?):(?:\/\/)?(.*)$/i)
+  if (!schemeMatch) return null
+
+  const scheme = schemeMatch[1].toLowerCase()
+  const remainder = schemeMatch[2].trim()
+  if (!remainder) return null
+
+  let authorityPart = remainder
+  let query = ''
+  const qIndex = remainder.indexOf('?')
+  if (qIndex !== -1) {
+    authorityPart = remainder.slice(0, qIndex)
+    query = remainder.slice(qIndex + 1)
+  } else {
+    const ampIdx = remainder.toLowerCase().indexOf('&transport=')
+    if (ampIdx !== -1) {
+      authorityPart = remainder.slice(0, ampIdx)
+      query = remainder.slice(ampIdx + 1)
+    }
+  }
+
+  let authority = authorityPart.trim().replace(/\/+$/, '')
+  if (!authority) return null
+
+  const atIndex = authority.indexOf('@')
+  if (atIndex !== -1) {
+    authority = authority.slice(atIndex + 1).trim()
+    if (!authority) return null
+  }
+
+  let host = ''
+  let port = null
+  const ipv6Match = authority.match(/^\[([0-9a-fA-F:]+)\](?::(.*))?$/)
+  if (ipv6Match) {
+    host = `[${ipv6Match[1]}]`
+    if (ipv6Match[2] !== undefined) port = ipv6Match[2].trim()
+  } else {
+    const colonIdx = authority.indexOf(':')
+    if (colonIdx !== -1) {
+      host = authority.slice(0, colonIdx).trim()
+      port = authority.slice(colonIdx + 1).trim()
+    } else {
+      host = authority.trim()
+    }
+  }
+
+  if (!host || /[\s"'<>\\/]/.test(host)) return null
+
+  if (port !== null) {
+    if (port === '') {
+      port = null
+    } else if (!/^\d+$/.test(port)) {
+      return null
+    } else {
+      const portNum = Number.parseInt(port, 10)
+      if (portNum < 1 || portNum > 65535) return null
+      port = String(portNum)
+    }
+  }
+
+  let normalizedQuery = ''
+  if (query.trim() && (scheme === 'turn' || scheme === 'turns')) {
+    const params = new URLSearchParams(query.trim())
+    const transportRaw = params.get('transport')
+    const transport = transportRaw ? transportRaw.trim().replace(/\/+$/, '').toLowerCase() : ''
+    if (scheme === 'turn' && (transport === 'udp' || transport === 'tcp')) {
+      normalizedQuery = `?transport=${transport}`
+    } else if (scheme === 'turns' && transport === 'tcp') {
+      normalizedQuery = '?transport=tcp'
+    }
+  }
+
+  return `${scheme}:${host}${port !== null ? `:${port}` : ''}${normalizedQuery}`
+}
+
+export function sanitizeIceServers(rawServers) {
+  if (!Array.isArray(rawServers)) return []
+  const cleaned = []
+
+  for (const entry of rawServers) {
+    const entryObj = typeof entry === 'string' ? { urls: entry } : entry
+    if (!entryObj || typeof entryObj !== 'object') continue
+
+    const rawUrls = entryObj.urls
+    const candidates =
+      typeof rawUrls === 'string'
+        ? rawUrls.includes(',')
+          ? rawUrls.split(',').map((u) => u.trim()).filter(Boolean)
+          : [rawUrls]
+        : Array.isArray(rawUrls)
+          ? rawUrls
+          : []
+
+    const validUrls = candidates.map((u) => normalizeIceServerUrl(u)).filter(Boolean)
+    if (validUrls.length === 0) continue
+
+    const nextEntry = {
+      urls: typeof rawUrls === 'string' && validUrls.length === 1 ? validUrls[0] : validUrls,
+    }
+    const hasTurn = validUrls.some((u) => u.startsWith('turn:') || u.startsWith('turns:'))
+    if (hasTurn) {
+      if (typeof entryObj.username === 'string' && entryObj.username.trim()) {
+        nextEntry.username = entryObj.username.trim()
+      }
+      if (typeof entryObj.credential === 'string' && entryObj.credential.trim()) {
+        nextEntry.credential = entryObj.credential.trim()
+      }
+    }
+    cleaned.push(nextEntry)
+  }
+
+  return cleaned
+}
+
+function normalizeStartBotIceConfig(startResponse) {
+  if (!startResponse || typeof startResponse !== 'object') return startResponse
+  if (!('iceConfig' in startResponse) || !startResponse.iceConfig || typeof startResponse.iceConfig !== 'object') {
+    return startResponse
+  }
+
+  const rawIceServers = startResponse.iceConfig.iceServers
+  if (!Array.isArray(rawIceServers)) return startResponse
+
+  const validIceServers = sanitizeIceServers(rawIceServers)
+  const resolvedIceServers =
+    validIceServers.length > 0 ? validIceServers : DEFAULT_STUN_ICE_SERVERS
+
+  return {
+    ...startResponse,
+    iceConfig: {
+      ...startResponse.iceConfig,
+      iceServers: resolvedIceServers,
+    },
+  }
+}
 
 function formatVoiceError(err) {
   if (!err) return 'Unable to start the voice conversation.'
@@ -52,6 +206,14 @@ function formatVoiceError(err) {
 
   if (statusCode === 401 || lower.includes('401') || lower.includes('unauthenticated') || lower.includes('unauthorized')) {
     return 'Your session has expired or could not be authenticated. Sign in again to use the voice assistant.'
+  }
+
+  if (
+    lower.includes('ice server') ||
+    lower.includes('invalid port') ||
+    lower.includes('rtcpeerconnection')
+  ) {
+    return 'Voice WebRTC ICE/TURN server configuration is invalid. Verify PIPECAT_ICE_SERVERS on the voice service.'
   }
 
   if (statusCode === 502 || lower.includes('502') || lower.includes('bad gateway') || lower.includes('unavailable')) {
@@ -365,16 +527,17 @@ export default function VoiceAssistant() {
         return
       }
 
+      const normalizedStartResponse = normalizeStartBotIceConfig(startResponse)
       if (
-        startResponse &&
-        typeof startResponse === 'object' &&
-        'iceConfig' in startResponse &&
-        Array.isArray(startResponse.iceConfig?.iceServers)
+        normalizedStartResponse &&
+        typeof normalizedStartResponse === 'object' &&
+        'iceConfig' in normalizedStartResponse &&
+        Array.isArray(normalizedStartResponse.iceConfig?.iceServers)
       ) {
-        transport.iceServers = startResponse.iceConfig.iceServers
+        transport.iceServers = normalizedStartResponse.iceConfig.iceServers
       }
 
-      await client.connect(startResponse)
+      await client.connect(normalizedStartResponse)
       if (!isCurrentAttempt()) {
         await client.disconnect().catch(() => {})
         return

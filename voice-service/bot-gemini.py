@@ -37,7 +37,7 @@ from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
 from pipecat.workers.runner import WorkerRunner
 
-from auth import configure_runner_security, validate_voice_startup_env
+from auth import configure_runner_security, resolve_voice_ice_servers, validate_voice_startup_env
 
 LOCAL_ENV_PATH = Path(__file__).resolve().with_name(".env")
 load_dotenv(dotenv_path=LOCAL_ENV_PATH, override=False)
@@ -192,11 +192,22 @@ async def bot(runner_args: RunnerArguments):
 
 
 if __name__ == "__main__":
+    import json as _json
+
     try:
         auth_token = validate_voice_startup_env()
     except RuntimeError as exc:
         logger.error("Voice service startup configuration error: {}", exc)
         sys.exit(1)
+
+    normalized_ice = resolve_voice_ice_servers()
+    if normalized_ice:
+        os.environ["PIPECAT_ICE_SERVERS"] = _json.dumps(normalized_ice, separators=(",", ":"))
+    elif os.environ.get("PIPECAT_ICE_SERVERS", "").strip():
+        logger.warning(
+            "PIPECAT_ICE_SERVERS contained no valid STUN/TURN entries; falling back to runner defaults."
+        )
+        os.environ.pop("PIPECAT_ICE_SERVERS", None)
 
     import pipecat.runner.run as runner_module
 

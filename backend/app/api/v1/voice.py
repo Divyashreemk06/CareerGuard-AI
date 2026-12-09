@@ -1,4 +1,8 @@
 import json
+import logging
+import re
+from typing import Any
+from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
@@ -6,7 +10,199 @@ import httpx
 
 from app.core.security import AuthenticatedUser, get_current_user
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/voice", tags=["Voice Assistant"])
+
+_DEFAULT_STUN_SERVER: dict[str, Any] = {"urls": ["stun:stun.l.google.com:19302"]}
+_ICE_SCHEME_RE = re.compile(r"^(stuns?|turns?):(?://)?(.*)$", re.IGNORECASE)
+_ICE_PORT_RE = re.compile(r"^(\d+)$")
+_IPV6_AUTHORITY_RE = re.compile(r"^\[([0-9a-fA-F:]+)\](?::(.*))?$")
+
+
+def _strip_wrapping_quotes(value: str) -> str:
+    text = value.strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1].strip()
+    return text
+
+
+def normalize_ice_url(raw_url: Any) -> str | None:
+    """Normalize and validate STUN/TURN URIs so browser RTCPeerConnection never receives invalid ports."""
+    if not isinstance(raw_url, str):
+        return None
+    candidate = _strip_wrapping_quotes(raw_url)
+    if not candidate:
+        return None
+
+    scheme_match = _ICE_SCHEME_RE.match(candidate)
+    if not scheme_match:
+        return None
+
+    scheme = scheme_match.group(1).lower()
+    remainder = scheme_match.group(2).strip()
+    if not remainder:
+        return None
+
+    query = ""
+    if "?" in remainder:
+        authority_part, query = remainder.split("?", 1)
+    elif "&transport=" in remainder.lower():
+        idx = remainder.lower().find("&transport=")
+        authority_part, query = remainder[:idx], remainder[idx + 1 :]
+    else:
+        authority_part = remainder
+
+    authority = authority_part.strip().rstrip("/")
+    if not authority:
+        return None
+    if "@" in authority:
+        authority = authority.split("@", 1)[1].strip()
+        if not authority:
+            return None
+
+    port: str | None = None
+    ipv6_match = _IPV6_AUTHORITY_RE.match(authority)
+    if ipv6_match:
+        host = f"[{ipv6_match.group(1)}]"
+        if ipv6_match.group(2) is not None:
+            port = ipv6_match.group(2).strip()
+    elif ":" in authority:
+        host_part, port_raw = authority.split(":", 1)
+        host = host_part.strip()
+        port = port_raw.strip()
+    else:
+        host = authority.strip()
+
+    if not host or any(ch.isspace() or ch in "\"'<>\\/" for ch in host):
+        return None
+
+    if port is not None:
+        if port == "":
+            port = None
+        else:
+            if not _ICE_PORT_RE.match(port):
+                return None
+            port_num = int(port)
+            if port_num < 1 or port_num > 65535:
+                return None
+            port = str(port_num)
+
+    normalized_query = ""
+    if query.strip() and scheme in ("turn", "turns"):
+        params = parse_qs(query.strip(), keep_blank_values=False)
+        transports = [t.strip().rstrip("/").lower() for t in params.get("transport", []) if t.strip()]
+        if transports:
+            transport = transports[0]
+            if scheme == "turn" and transport in ("udp", "tcp"):
+                normalized_query = f"?transport={transport}"
+            elif scheme == "turns" and transport == "tcp":
+                normalized_query = "?transport=tcp"
+
+    base = f"{scheme}:{host}"
+    if port is not None:
+        base = f"{base}:{port}"
+    return f"{base}{normalized_query}"
+
+
+def sanitize_ice_servers(raw_servers: Any) -> list[dict[str, Any]]:
+    """Parse and sanitize ICE server entries while preserving valid credentials."""
+    if not raw_servers:
+        return []
+
+    parsed: Any = raw_servers
+    if isinstance(parsed, str):
+        text = _strip_wrapping_quotes(parsed)
+        if not text:
+            return []
+        if text.startswith("[") or text.startswith("{"):
+            try:
+                decoded = json.loads(text)
+            except json.JSONDecodeError:
+                repaired = re.sub(r",\s*([\]}])", r"\1", text)
+                try:
+                    decoded = json.loads(repaired)
+                except json.JSONDecodeError:
+                    decoded = None
+            if isinstance(decoded, str):
+                try:
+                    decoded = json.loads(_strip_wrapping_quotes(decoded))
+                except json.JSONDecodeError:
+                    decoded = None
+            parsed = decoded if decoded is not None else [i.strip() for i in text.split(",") if i.strip()]
+        else:
+            parsed = [i.strip() for i in text.split(",") if i.strip()]
+
+    if isinstance(parsed, dict):
+        entries: list[Any] = [parsed]
+    elif isinstance(parsed, (list, tuple)):
+        entries = list(parsed)
+    else:
+        return []
+
+    cleaned: list[dict[str, Any]] = []
+    for entry in entries:
+        if isinstance(entry, str):
+            raw_urls: Any = [u.strip() for u in entry.split(",") if u.strip()] if "," in entry else entry
+            entry_dict: dict[str, Any] = {"urls": raw_urls}
+        elif isinstance(entry, dict):
+            entry_dict = dict(entry)
+        else:
+            continue
+
+        raw_urls = entry_dict.get("urls")
+        if isinstance(raw_urls, str):
+            url_candidates = (
+                [u.strip() for u in raw_urls.split(",") if u.strip()]
+                if "," in raw_urls
+                else [raw_urls]
+            )
+        elif isinstance(raw_urls, (list, tuple)):
+            url_candidates = list(raw_urls)
+        else:
+            continue
+
+        valid_urls = [u for u in (normalize_ice_url(item) for item in url_candidates) if u]
+        if not valid_urls:
+            continue
+
+        item_out: dict[str, Any] = {
+            "urls": valid_urls[0] if isinstance(raw_urls, str) and len(valid_urls) == 1 else valid_urls
+        }
+        if any(url.startswith(("turn:", "turns:")) for url in valid_urls):
+            username = entry_dict.get("username")
+            credential = entry_dict.get("credential")
+            if isinstance(username, str) and username.strip():
+                item_out["username"] = username.strip()
+            if isinstance(credential, str) and credential.strip():
+                item_out["credential"] = credential.strip()
+        cleaned.append(item_out)
+    return cleaned
+
+
+def _sanitize_start_response_ice_config(
+    data: dict[str, Any], payload: dict[str, Any], settings: Any
+) -> dict[str, Any]:
+    raw_ice_config = data.get("iceConfig")
+    fallback_ice = sanitize_ice_servers(getattr(settings, "pipecat_ice_servers", ""))
+
+    if isinstance(raw_ice_config, dict) and "iceServers" in raw_ice_config:
+        raw_servers = raw_ice_config.get("iceServers")
+        cleaned_servers = sanitize_ice_servers(raw_servers)
+        if isinstance(raw_servers, list) and len(cleaned_servers) < len(raw_servers):
+            logger.warning(
+                "Filtered %d invalid ICE server entry/entries from upstream voice start response.",
+                len(raw_servers) - len(cleaned_servers),
+            )
+        if not cleaned_servers:
+            if fallback_ice:
+                cleaned_servers = fallback_ice
+            elif payload.get("enableDefaultIceServers", True):
+                cleaned_servers = [dict(_DEFAULT_STUN_SERVER)]
+        data["iceConfig"] = {**raw_ice_config, "iceServers": cleaned_servers}
+    elif fallback_ice and (raw_ice_config is None or raw_ice_config == {}):
+        data["iceConfig"] = {"iceServers": fallback_ice}
+
+    return data
 
 
 def _pipecat_base_url(request: Request) -> str:
@@ -112,7 +308,7 @@ async def start_voice_session(
         sessions.pop(next(iter(sessions)))
     sessions[session_id] = str(current_user.id)
 
-    return data
+    return _sanitize_start_response_ice_config(data, payload, request.app.state.settings)
 
 
 async def _proxy_voice_signaling(

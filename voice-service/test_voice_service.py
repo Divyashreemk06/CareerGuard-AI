@@ -11,7 +11,10 @@ import pipecat.runner.run as runner_module
 from auth import (
     VoiceServiceAuthMiddleware,
     configure_runner_security,
+    normalize_ice_url,
+    parse_and_normalize_ice_servers,
     register_health_route,
+    resolve_voice_ice_servers,
     validate_voice_startup_env,
 )
 
@@ -134,6 +137,65 @@ class VoiceServiceSecurityTests(unittest.TestCase):
         spec.loader.exec_module(module)
         self.assertEqual(module.LOCAL_ENV_PATH, bot_path.with_name(".env"))
         self.assertTrue(callable(module.bot))
+
+    def test_ice_server_url_normalization_and_quoted_json_recovery(self) -> None:
+        self.assertEqual(
+            normalize_ice_url("turns://global.relay.metered.ca:443/?transport=tcp"),
+            "turns:global.relay.metered.ca:443?transport=tcp",
+        )
+        self.assertEqual(
+            normalize_ice_url("turn:global.relay.metered.ca:80&transport=TCP"),
+            "turn:global.relay.metered.ca:80?transport=tcp",
+        )
+        self.assertEqual(
+            normalize_ice_url("stun:stun.relay.metered.ca:80/?transport=udp"),
+            "stun:stun.relay.metered.ca:80",
+        )
+        self.assertIsNone(normalize_ice_url("turn:global.relay.metered.ca:port"))
+        self.assertIsNone(normalize_ice_url("turn:global.relay.metered.ca:70000"))
+
+        quoted_json = (
+            '\'[{"urls":"stun:stun.relay.metered.ca:80"},'
+            '{"urls":"turns://global.relay.metered.ca:443/?transport=tcp","username":"u1","credential":"c1"},'
+            '{"urls":"turn:bad.example.com:invalid_port","username":"u1","credential":"c1"},]\''
+        )
+        normalized = parse_and_normalize_ice_servers(quoted_json)
+        self.assertEqual(
+            normalized,
+            [
+                {"urls": "stun:stun.relay.metered.ca:80"},
+                {
+                    "urls": "turns:global.relay.metered.ca:443?transport=tcp",
+                    "username": "u1",
+                    "credential": "c1",
+                },
+            ],
+        )
+        # Verify Pipecat runner's own parser accepts the normalized JSON cleanly
+        runner_parsed = runner_module._parse_ice_servers(
+            __import__("json").dumps(normalized, separators=(",", ":"))
+        )
+        self.assertEqual(runner_parsed, normalized)
+
+    def test_resolve_voice_ice_servers_from_metered_env_vars(self) -> None:
+        resolved = resolve_voice_ice_servers(
+            {
+                "METERED_TURN_URLS": "stun:stun.relay.metered.ca:80,turns://global.relay.metered.ca:443/?transport=tcp",
+                "METERED_TURN_USERNAME": "metered-user",
+                "METERED_TURN_CREDENTIAL": "metered-cred",
+            }
+        )
+        self.assertEqual(
+            resolved,
+            [
+                {"urls": "stun:stun.relay.metered.ca:80"},
+                {
+                    "urls": "turns:global.relay.metered.ca:443?transport=tcp",
+                    "username": "metered-user",
+                    "credential": "metered-cred",
+                },
+            ],
+        )
 
 
 if __name__ == "__main__":

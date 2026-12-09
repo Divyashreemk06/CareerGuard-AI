@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     # Pipecat Voice Assistant
     pipecat_base_url: str = "http://127.0.0.1:7860"
     pipecat_auth_token: str = ""
+    pipecat_ice_servers: str = ""
 
     # Supabase
     supabase_url: str = ""

@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAuth } from '../hooks/useAuth'
 import { API_BASE_URL } from '../services/api'
-import VoiceAssistant from './VoiceAssistant'
+import VoiceAssistant, { normalizeIceServerUrl, sanitizeIceServers } from './VoiceAssistant'
 
 const mockTransportInstances = []
 const mockClientInstances = []
@@ -289,5 +289,67 @@ describe('VoiceAssistant', () => {
     })
     const startArgs = mockClientInstances[0].startBot.mock.calls[0][0]
     expect(startArgs.endpoint).toBe('https://api.careerguard.example/api/v1/voice/start')
+  })
+
+  it('normalizes and filters malformed ICE server ports before RTCPeerConnection setup', async () => {
+    const user = userEvent.setup()
+
+    expect(normalizeIceServerUrl('turns://global.relay.metered.ca:443/?transport=tcp')).toBe(
+      'turns:global.relay.metered.ca:443?transport=tcp',
+    )
+    expect(normalizeIceServerUrl('turn:global.relay.metered.ca:port')).toBeNull()
+    expect(normalizeIceServerUrl('turn:global.relay.metered.ca:99999')).toBeNull()
+    expect(
+      sanitizeIceServers([
+        { urls: 'stun:stun.relay.metered.ca:80' },
+        {
+          urls: 'turns://global.relay.metered.ca:443/?transport=tcp',
+          username: 'u1',
+          credential: 'c1',
+        },
+        { urls: 'turn:broken.example.com:invalid' },
+      ]),
+    ).toEqual([
+      { urls: 'stun:stun.relay.metered.ca:80' },
+      {
+        urls: 'turns:global.relay.metered.ca:443?transport=tcp',
+        username: 'u1',
+        credential: 'c1',
+      },
+    ])
+
+    nextStartBotImpl = async () => ({
+      sessionId: 'sess-ice-clean',
+      iceConfig: {
+        iceServers: [
+          { urls: 'stun://stun.relay.metered.ca:80/' },
+          {
+            urls: 'turns://global.relay.metered.ca:443/?transport=tcp',
+            username: 'm-user',
+            credential: 'm-cred',
+          },
+          { urls: 'turn:bad.relay.metered.ca:notaport', username: 'm-user', credential: 'm-cred' },
+        ],
+      },
+    })
+
+    render(<VoiceAssistant />)
+    await user.click(screen.getByRole('button', { name: /open voice assistant/i }))
+    await user.click(screen.getByRole('button', { name: /start conversation/i }))
+
+    expect(await screen.findByText('Connected')).toBeInTheDocument()
+    const expectedClean = [
+      { urls: 'stun:stun.relay.metered.ca:80' },
+      {
+        urls: 'turns:global.relay.metered.ca:443?transport=tcp',
+        username: 'm-user',
+        credential: 'm-cred',
+      },
+    ]
+    expect(mockTransportInstances[0].iceServers).toEqual(expectedClean)
+    expect(mockClientInstances[0].connect).toHaveBeenCalledWith({
+      sessionId: 'sess-ice-clean',
+      iceConfig: { iceServers: expectedClean },
+    })
   })
 })
