@@ -289,6 +289,25 @@ describe('VoiceAssistant', () => {
     })
     const startArgs = mockClientInstances[0].startBot.mock.calls[0][0]
     expect(startArgs.endpoint).toBe('https://api.careerguard.example/api/v1/voice/start')
+    expect(mockTransportInstances[0].opts).toEqual({
+      offerUrlTemplate: 'https://api.careerguard.example/api/v1/voice/sessions/:sessionId/api/offer',
+    })
+  })
+
+  it('surfaces actionable session-expired guidance when offer signaling returns 404', async () => {
+    const user = userEvent.setup()
+    nextConnectImpl = async () => {
+      const err = new Error('WebRTC offer rejected with status 404')
+      err.status = 404
+      throw err
+    }
+
+    render(<VoiceAssistant />)
+    await user.click(screen.getByRole('button', { name: /open voice assistant/i }))
+    await user.click(screen.getByRole('button', { name: /start conversation/i }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/voice session expired/i)
+    expect(screen.getByRole('button', { name: /retry connection/i })).toBeInTheDocument()
   })
 
   it('normalizes and filters malformed ICE server ports before RTCPeerConnection setup', async () => {

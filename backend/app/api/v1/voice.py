@@ -8,10 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 import httpx
 
+from app.core.config import Settings
 from app.core.security import AuthenticatedUser, get_current_user
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/voice", tags=["Voice Assistant"])
+
+_VOICE_START_TIMEOUT = httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0)
+_VOICE_SIGNALING_TIMEOUT = httpx.Timeout(connect=15.0, read=45.0, write=15.0, pool=15.0)
 
 _DEFAULT_STUN_SERVER: dict[str, Any] = {"urls": ["stun:stun.l.google.com:19302"]}
 _ICE_SCHEME_RE = re.compile(r"^(stuns?|turns?):(?://)?(.*)$", re.IGNORECASE)
@@ -206,7 +210,8 @@ def _sanitize_start_response_ice_config(
 
 
 def _pipecat_base_url(request: Request) -> str:
-    return str(request.app.state.settings.pipecat_base_url).strip().rstrip("/")
+    cleaned = Settings._clean_url_value(str(request.app.state.settings.pipecat_base_url))
+    return cleaned.removesuffix("/start").rstrip("/")
 
 
 def _pipecat_headers(
@@ -259,7 +264,7 @@ async def start_voice_session(
     upstream_headers = _pipecat_headers(request)
 
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=_VOICE_START_TIMEOUT) as client:
             upstream = await client.post(
                 f"{base_url}/start",
                 json=payload,
@@ -330,12 +335,24 @@ async def _proxy_voice_signaling(
     try:
         body = await request.body()
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=_VOICE_SIGNALING_TIMEOUT) as client:
             upstream = await client.request(
                 method=request.method,
                 url=f"{base_url}/sessions/{session_id}/api/offer",
                 content=body,
                 headers=upstream_headers,
+            )
+
+        if upstream.status_code == 404:
+            sessions.pop(session_id, None)
+            logger.warning(
+                "Upstream voice service returned 404 for session %s (%s); evicted stale session.",
+                session_id,
+                request.method,
+            )
+            raise HTTPException(
+                status_code=404,
+                detail="Voice session expired or not found on the voice service.",
             )
 
         return Response(

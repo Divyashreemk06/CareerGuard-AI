@@ -384,3 +384,41 @@ def test_voice_start_falls_back_to_default_stun_when_all_upstream_ice_entries_in
         assert res.json()["iceConfig"]["iceServers"] == [
             {"urls": ["stun:stun.l.google.com:19302"]}
         ]
+
+
+def test_voice_signaling_normalizes_pipecat_base_url_and_evicts_upstream_404_session(
+    tmp_path: Path, monkeypatch
+) -> None:
+    captured_urls: list[str] = []
+
+    async def _fake_request(method, url, **kwargs):
+        captured_urls.append(f"{method} {url}")
+        if url.endswith("/start"):
+            return httpx.Response(200, json={"sessionId": "sess-404-evict"})
+        return httpx.Response(404, text="Invalid or not-yet-ready session_id")
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: _FakeAsyncClient(_fake_request))
+
+    user_id = uuid4()
+    app = create_app(
+        _make_settings(tmp_path, pipecat_base_url='"https://voice.example.com/start/"')
+    )
+    app.dependency_overrides[get_current_user] = lambda: _auth_user(user_id)
+
+    with TestClient(app) as client:
+        start_res = client.post("/api/v1/voice/start", json={"transport": "webrtc"})
+        assert start_res.status_code == 200
+        assert "sess-404-evict" in app.state.pipecat_sessions
+
+        offer_res = client.post(
+            "/api/v1/voice/sessions/sess-404-evict/api/offer",
+            json={"sdp": "v=0", "type": "offer"},
+        )
+        assert offer_res.status_code == 404
+        assert "expired" in offer_res.json()["error"]["message"].lower()
+        assert "sess-404-evict" not in app.state.pipecat_sessions
+
+    assert captured_urls == [
+        "POST https://voice.example.com/start",
+        "POST https://voice.example.com/sessions/sess-404-evict/api/offer",
+    ]

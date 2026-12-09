@@ -130,4 +130,39 @@ describe('apiRequest cancellation and response parsing', () => {
     expect(globalThis.fetch.mock.calls[1][1].headers.Authorization).toBe('Bearer refreshed-jwt-token')
     delete supabase.auth.refreshSession
   })
+
+  it('deduplicates concurrent Supabase token refreshes and proactively refreshes near-expiry tokens', async () => {
+    const { supabase } = await import('./supabase')
+    supabase.auth.getSession.mockResolvedValue({
+      data: {
+        session: {
+          access_token: 'expiring-jwt-token',
+          expires_at: Math.floor(Date.now() / 1000) + 5,
+        },
+      },
+    })
+    supabase.auth.refreshSession = vi.fn(async () => ({
+      data: { session: { access_token: 'fresh-single-token', expires_at: Math.floor(Date.now() / 1000) + 3600 } },
+      error: null,
+    }))
+
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true }),
+    }))
+
+    await Promise.all([apiRequest('/me'), apiRequest('/settings'), apiRequest('/dashboard/summary')])
+
+    expect(supabase.auth.refreshSession).toHaveBeenCalledTimes(1)
+    expect(globalThis.fetch).toHaveBeenCalledTimes(3)
+    for (const [, init] of globalThis.fetch.mock.calls) {
+      expect(init.headers.Authorization).toBe('Bearer fresh-single-token')
+    }
+
+    supabase.auth.getSession.mockResolvedValue({
+      data: { session: { access_token: 'test-jwt-token' } },
+    })
+    delete supabase.auth.refreshSession
+  })
 })

@@ -3,11 +3,13 @@ import { PipecatClient } from '@pipecat-ai/client-js'
 import { SmallWebRTCTransport } from '@pipecat-ai/small-webrtc-transport'
 import { Mic, MicOff, Phone, PhoneOff, RotateCcw, Volume2, X } from 'lucide-react'
 import { useAuth } from '../hooks/useAuth'
-import { API_BASE_URL } from '../services/api'
+import { API_BASE_URL, getValidAccessToken } from '../services/api'
 import Alert from './Alert'
 import Spinner from './Spinner'
 
-const VOICE_START_ENDPOINT = `${API_BASE_URL.replace(/\/+$/, '')}/voice/start`
+const CLEAN_API_BASE_URL = API_BASE_URL.replace(/\/+$/, '')
+const VOICE_START_ENDPOINT = `${CLEAN_API_BASE_URL}/voice/start`
+const VOICE_OFFER_URL_TEMPLATE = `${CLEAN_API_BASE_URL}/voice/sessions/:sessionId/api/offer`
 const DEFAULT_STUN_ICE_SERVERS = [{ urls: ['stun:stun.l.google.com:19302'] }]
 
 function stripWrappingQuotes(value) {
@@ -216,6 +218,10 @@ function formatVoiceError(err) {
     return 'Voice WebRTC ICE/TURN server configuration is invalid. Verify PIPECAT_ICE_SERVERS on the voice service.'
   }
 
+  if (statusCode === 404 || lower.includes('status 404') || lower.includes('404')) {
+    return 'Voice session expired or could not be found on the voice service. Click Retry connection to start a new session.'
+  }
+
   if (statusCode === 502 || lower.includes('502') || lower.includes('bad gateway') || lower.includes('unavailable')) {
     return 'Voice service is unavailable or failed to start a session. Confirm the CareerGuard voice service is running and Gemini API credentials are configured.'
   }
@@ -413,9 +419,18 @@ export default function VoiceAssistant() {
     let client = null
     let webrtcConnected = false
     let hadError = false
+    let activeBearerToken = (await getValidAccessToken()) ?? accessToken
+    if (!activeBearerToken) {
+      setError('Sign in to start a voice conversation.')
+      updateStatus('error')
+      return
+    }
+    accessTokenRef.current = activeBearerToken
 
     try {
-      const transport = new SmallWebRTCTransport()
+      const transport = new SmallWebRTCTransport({
+        offerUrlTemplate: VOICE_OFFER_URL_TEMPLATE,
+      })
 
       client = new PipecatClient({
         transport,
@@ -499,22 +514,35 @@ export default function VoiceAssistant() {
 
       clientRef.current = client
 
-      // Use native Headers so SmallWebRTCTransport preserves Authorization on /start, POST offer, and PATCH ICE candidates.
-      const authHeaders = new Headers({
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      })
-
-      const startBotParams = {
+      const buildStartBotParams = (bearerToken) => ({
         endpoint: VOICE_START_ENDPOINT,
-        headers: authHeaders,
+        headers: new Headers({
+          Authorization: `Bearer ${bearerToken}`,
+          'Content-Type': 'application/json',
+        }),
         requestData: {
           transport: 'webrtc',
           enableDefaultIceServers: true,
         },
-      }
+      })
 
-      const startResponse = await client.startBot(startBotParams)
+      let startResponse
+      try {
+        startResponse = await client.startBot(buildStartBotParams(activeBearerToken))
+      } catch (startErr) {
+        if (startErr?.status === 401) {
+          const refreshedToken = await getValidAccessToken({ forceRefresh: true })
+          if (refreshedToken && refreshedToken !== activeBearerToken) {
+            activeBearerToken = refreshedToken
+            accessTokenRef.current = refreshedToken
+            startResponse = await client.startBot(buildStartBotParams(refreshedToken))
+          } else {
+            throw startErr
+          }
+        } else {
+          throw startErr
+        }
+      }
       const resolvedSessionId =
         startResponse?.sessionId || startResponse?.session_id || null
       if (resolvedSessionId) {
@@ -523,7 +551,7 @@ export default function VoiceAssistant() {
       if (!isCurrentAttempt()) {
         sessionIdRef.current = null
         await client.disconnect().catch(() => {})
-        releaseBackendSession(resolvedSessionId, accessToken)
+        releaseBackendSession(resolvedSessionId, activeBearerToken)
         return
       }
 
@@ -555,7 +583,7 @@ export default function VoiceAssistant() {
         clientRef.current = null
       }
       await client?.disconnect().catch(() => {})
-      releaseBackendSession(failedSessionId, accessToken)
+      releaseBackendSession(failedSessionId, activeBearerToken)
       clearAudioElement()
       if (isCurrentAttempt()) {
         setError(formatVoiceError(err))

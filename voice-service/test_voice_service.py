@@ -110,6 +110,69 @@ class VoiceServiceSecurityTests(unittest.TestCase):
         paths = {getattr(route, "path", None) for route in runner_module.app.routes}
         self.assertIn("/health", paths)
 
+    def test_secured_runner_routes_start_offer_and_patch_on_same_session(self) -> None:
+        import argparse
+        from unittest.mock import AsyncMock, patch
+        from fastapi import FastAPI
+        import pipecat.runner.run as fresh_runner
+
+        original_app = fresh_runner.app
+        original_configure = fresh_runner._configure_server_app
+        try:
+            fresh_runner.app = FastAPI()
+            configure_runner_security(fresh_runner, "runner-secret")
+            args = argparse.Namespace(
+                allowed_origins=["*"],
+                transport="webrtc",
+                ice_servers=[],
+                esp32=False,
+                host="0.0.0.0",
+                port=7860,
+                downloads_folder=None,
+                uploads_folder=None,
+                whatsapp=False,
+                dialin=False,
+                ws_auth="none",
+            )
+            fresh_runner._configure_server_app(args)
+
+            with (
+                patch(
+                    "pipecat.transports.smallwebrtc.request_handler.SmallWebRTCRequestHandler.handle_web_request",
+                    new=AsyncMock(return_value={"sdp": "ans", "type": "answer", "pc_id": "pc-1"}),
+                ),
+                patch(
+                    "pipecat.transports.smallwebrtc.request_handler.SmallWebRTCRequestHandler.handle_patch_request",
+                    new=AsyncMock(return_value=None),
+                ),
+            ):
+                with TestClient(fresh_runner.app) as client:
+                    start_res = client.post(
+                        "/start",
+                        json={"transport": "webrtc", "enableDefaultIceServers": True},
+                        headers={"X-Voice-Service-Token": "runner-secret"},
+                    )
+                    self.assertEqual(start_res.status_code, 200)
+                    sid = start_res.json()["sessionId"]
+
+                    offer_res = client.post(
+                        f"/sessions/{sid}/api/offer",
+                        json={"sdp": "v=0", "type": "offer"},
+                        headers={"X-Voice-Service-Token": "runner-secret"},
+                    )
+                    self.assertEqual(offer_res.status_code, 200)
+                    self.assertEqual(offer_res.json()["pc_id"], "pc-1")
+
+                    patch_res = client.patch(
+                        f"/sessions/{sid}/api/offer",
+                        json={"pc_id": "pc-1", "candidates": []},
+                        headers={"X-Voice-Service-Token": "runner-secret"},
+                    )
+                    self.assertEqual(patch_res.status_code, 200)
+        finally:
+            fresh_runner.app = original_app
+            fresh_runner._configure_server_app = original_configure
+
     def test_bot_gemini_cli_exits_nonzero_without_required_env(self) -> None:
         env = dict(os.environ)
         env["ENVIRONMENT"] = "production"
