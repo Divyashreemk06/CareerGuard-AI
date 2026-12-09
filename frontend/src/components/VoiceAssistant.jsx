@@ -526,6 +526,8 @@ export default function VoiceAssistant() {
     let webrtcConnected = false
     let hadError = false
     let peerTrackListenerAttached = false
+    let micVerified = false
+    let verifyInFlight = null
     let activeBearerToken = (await getValidAccessToken()) ?? accessToken
     if (!activeBearerToken) {
       setError('Sign in to start a voice conversation.')
@@ -554,20 +556,32 @@ export default function VoiceAssistant() {
             }
           })
         }
-        try {
-          const micCheck = await verifyAndEnsureMicTrack(client, transport)
-          syncRemoteAudioFromPeer(client, transport)
-          if (!isCurrentAttempt() || hadError || statusRef.current === 'error') return
-          webrtcConnected = true
-          updateStatus('connected')
-          setMicMuted(!micCheck.micEnabled)
-        } catch (audioErr) {
-          if (!isCurrentAttempt()) return
-          hadError = true
-          setError(formatVoiceError(audioErr))
-          updateStatus('error')
-          void client?.disconnect?.().catch(() => {})
+        syncRemoteAudioFromPeer(client, transport)
+        if (micVerified) return
+        if (verifyInFlight) {
+          await verifyInFlight
+          return
         }
+        verifyInFlight = (async () => {
+          try {
+            const micCheck = await verifyAndEnsureMicTrack(client, transport)
+            syncRemoteAudioFromPeer(client, transport)
+            if (!isCurrentAttempt() || hadError || statusRef.current === 'error') return
+            micVerified = true
+            webrtcConnected = true
+            updateStatus('connected')
+            setMicMuted(!micCheck.micEnabled)
+          } catch (audioErr) {
+            if (!isCurrentAttempt()) return
+            hadError = true
+            setError(formatVoiceError(audioErr))
+            updateStatus('error')
+            void client?.disconnect?.().catch(() => {})
+          } finally {
+            verifyInFlight = null
+          }
+        })()
+        await verifyInFlight
       }
 
       client = new PipecatClient({
@@ -723,6 +737,9 @@ export default function VoiceAssistant() {
               } else if (report.type === 'inbound-rtp' && report.kind === 'audio') {
                 summary.inboundPackets = report.packetsReceived
                 summary.inboundBytes = report.bytesReceived
+                summary.inboundPacketsLost = report.packetsLost
+                summary.inboundJitterMs =
+                  typeof report.jitter === 'number' ? Math.round(report.jitter * 1000) : undefined
               }
             })
             console.info('[VoiceDiag] WebRTC RTP stats (2s):', summary)

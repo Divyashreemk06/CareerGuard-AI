@@ -10,17 +10,18 @@ import asyncio
 import os
 from pathlib import Path
 import sys
+import time
 
 from dotenv import load_dotenv
 from loguru import logger
 from PIL import Image
-from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     ErrorFrame,
     Frame,
     InputAudioRawFrame,
+    InterruptionFrame,
     LLMContextFrame,
     LLMRunFrame,
     OutputAudioRawFrame,
@@ -29,10 +30,6 @@ from pipecat.frames.frames import (
     TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
-    UserStartedSpeakingFrame,
-    UserStoppedSpeakingFrame,
-    VADUserStartedSpeakingFrame,
-    VADUserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -44,9 +41,15 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
-from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
+from pipecat.services.google.gemini_live.llm import (
+    EndSensitivity,
+    GeminiLiveLLMService,
+    GeminiVADParams,
+    StartSensitivity,
+)
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
+from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
 from auth import configure_runner_security, resolve_voice_ice_servers, validate_voice_startup_env
@@ -72,6 +75,7 @@ transport_params = {
     "webrtc": lambda: TransportParams(
         audio_in_enabled=True,
         audio_out_enabled=True,
+        audio_out_10ms_chunks=4,
         video_out_enabled=_is_webrtc_video_out_enabled(),
         video_out_width=1024,
         video_out_height=576,
@@ -120,63 +124,81 @@ class TalkingAnimation(FrameProcessor):
 
 
 class AudioPipelineDiagnostics(FrameProcessor):
-    """Logs non-sensitive frame counts and rates at inbound/outbound audio stages."""
+    """Logs non-sensitive frame counts, turn timing, and jitter diagnostics."""
 
     def __init__(self, stage: str):
         super().__init__()
         self._stage = stage
         self.audio_frames = 0
         self.audio_bytes = 0
+        self.interruptions = 0
+        self._turn_chunks = 0
+        self._turn_bytes = 0
+        self._turn_started_at: float | None = None
+        self._last_chunk_at: float | None = None
+        self._max_chunk_gap_ms = 0.0
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, InputAudioRawFrame):
+        if self._stage == "inbound" and isinstance(frame, InputAudioRawFrame):
             self.audio_frames += 1
             self.audio_bytes += len(frame.audio)
-            if self.audio_frames == 1 or self.audio_frames % 100 == 0:
+            if self.audio_frames == 1 or self.audio_frames % 150 == 0:
                 logger.info(
-                    "[VoiceDiag:{}] inbound mic audio frames={} total_bytes={} rate={}Hz ch={}",
-                    self._stage,
+                    "[VoiceDiag:inbound] mic frames={} total_bytes={} rate={}Hz ch={}",
                     self.audio_frames,
                     self.audio_bytes,
                     frame.sample_rate,
                     frame.num_channels,
                 )
-        elif isinstance(frame, (TTSAudioRawFrame, OutputAudioRawFrame)):
+        elif self._stage == "outbound" and isinstance(frame, (TTSAudioRawFrame, OutputAudioRawFrame)):
+            now = time.monotonic()
+            if self._last_chunk_at is not None and self._turn_chunks > 0:
+                gap_ms = (now - self._last_chunk_at) * 1000.0
+                if gap_ms > self._max_chunk_gap_ms:
+                    self._max_chunk_gap_ms = gap_ms
+            self._last_chunk_at = now
             self.audio_frames += 1
             self.audio_bytes += len(frame.audio)
-            if self.audio_frames == 1 or self.audio_frames % 50 == 0:
+            self._turn_chunks += 1
+            self._turn_bytes += len(frame.audio)
+            if self._turn_chunks == 1:
+                ttfa_ms = (
+                    (now - self._turn_started_at) * 1000.0
+                    if self._turn_started_at is not None
+                    else 0.0
+                )
                 logger.info(
-                    "[VoiceDiag:{}] outbound bot audio chunks={} total_bytes={} rate={}Hz",
-                    self._stage,
-                    self.audio_frames,
-                    self.audio_bytes,
+                    "[VoiceDiag:outbound] first assistant audio chunk (ttfa_ms={:.0f} bytes={} rate={}Hz)",
+                    ttfa_ms,
+                    len(frame.audio),
                     frame.sample_rate,
                 )
-        elif isinstance(frame, TTSStartedFrame):
-            logger.info("[VoiceDiag:{}] Gemini started emitting TTS audio", self._stage)
-        elif isinstance(frame, TTSStoppedFrame):
+        elif self._stage == "outbound" and isinstance(frame, TTSStartedFrame):
+            self._turn_chunks = 0
+            self._turn_bytes = 0
+            self._turn_started_at = time.monotonic()
+            self._last_chunk_at = None
+            self._max_chunk_gap_ms = 0.0
+            logger.info("[VoiceDiag:outbound] Gemini started emitting TTS audio")
+        elif self._stage == "outbound" and isinstance(frame, TTSStoppedFrame):
             logger.info(
-                "[VoiceDiag:{}] Gemini stopped emitting TTS audio (chunks={} total_bytes={})",
-                self._stage,
-                self.audio_frames,
-                self.audio_bytes,
+                "[VoiceDiag:outbound] Gemini finished TTS audio (turn_chunks={} turn_bytes={} max_gap_ms={:.1f})",
+                self._turn_chunks,
+                self._turn_bytes,
+                self._max_chunk_gap_ms,
             )
+            self._turn_started_at = None
+            self._last_chunk_at = None
+        elif isinstance(frame, InterruptionFrame):
+            self.interruptions += 1
+            if self._stage == "outbound":
+                logger.info("[VoiceDiag:outbound] interruption #{}", self.interruptions)
         elif isinstance(frame, (BotStartedSpeakingFrame, BotStoppedSpeakingFrame)):
             logger.info("[VoiceDiag:{}] {}", self._stage, type(frame).__name__)
-        elif isinstance(
-            frame,
-            (
-                VADUserStartedSpeakingFrame,
-                VADUserStoppedSpeakingFrame,
-                UserStartedSpeakingFrame,
-                UserStoppedSpeakingFrame,
-            ),
-        ):
-            logger.info("[VoiceDiag:{}] {}", self._stage, type(frame).__name__)
-        elif isinstance(frame, LLMContextFrame):
-            logger.info("[VoiceDiag:{}] LLMContextFrame forwarded to Gemini", self._stage)
+        elif self._stage == "inbound" and isinstance(frame, LLMContextFrame):
+            logger.info("[VoiceDiag:inbound] LLMContextFrame forwarded to Gemini")
         elif isinstance(frame, ErrorFrame):
             logger.error("[VoiceDiag:{}] pipeline ErrorFrame: {}", self._stage, frame.error)
 
@@ -200,6 +222,12 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
                 "so speak naturally without markdown or special characters and keep answers brief."
             ),
             voice="Charon",
+            vad=GeminiVADParams(
+                start_sensitivity=StartSensitivity.START_SENSITIVITY_HIGH,
+                end_sensitivity=EndSensitivity.END_SENSITIVITY_HIGH,
+                prefix_padding_ms=120,
+                silence_duration_ms=550,
+            ),
         ),
     )
 
@@ -208,7 +236,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         context,
         realtime_service_mode=True,
         user_params=LLMUserAggregatorParams(
-            vad_analyzer=SileroVADAnalyzer(),
+            user_turn_strategies=ExternalUserTurnStrategies(enable_interruptions=False),
         ),
     )
 

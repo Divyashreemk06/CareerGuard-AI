@@ -206,8 +206,17 @@ class VoiceServiceSecurityTests(unittest.TestCase):
         import asyncio
         import importlib.util
         from pathlib import Path
-        from pipecat.frames.frames import InputAudioRawFrame, TTSAudioRawFrame, TTSStartedFrame, TTSStoppedFrame
-        from pipecat.processors.frame_processor import FrameDirection
+        from pipecat.clocks.system_clock import SystemClock
+        from pipecat.frames.frames import (
+            InputAudioRawFrame,
+            InterruptionFrame,
+            TTSAudioRawFrame,
+            TTSStartedFrame,
+            TTSStoppedFrame,
+        )
+        from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+        from pipecat.transports.smallwebrtc.transport import RawAudioTrack
+        from pipecat.utils.asyncio.task_manager import TaskManager
 
         bot_path = Path(__file__).resolve().with_name("bot-gemini.py")
         spec = importlib.util.spec_from_file_location("bot_gemini_diag_check", bot_path)
@@ -224,22 +233,39 @@ class VoiceServiceSecurityTests(unittest.TestCase):
         outbound.push_frame = _noop_push
 
         async def _run():
-            await inbound.process_frame(
-                InputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=16000, num_channels=1),
-                FrameDirection.DOWNSTREAM,
-            )
+            tm = TaskManager(loop=asyncio.get_running_loop())
+            setup = FrameProcessorSetup(clock=SystemClock(), task_manager=tm, pipeline_worker=None)
+            await inbound.setup(setup)
+            await outbound.setup(setup)
+
+            sample_in = InputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=16000, num_channels=1)
+            await inbound.process_frame(sample_in, FrameDirection.DOWNSTREAM)
+            await outbound.process_frame(sample_in, FrameDirection.DOWNSTREAM)
             await outbound.process_frame(TTSStartedFrame(), FrameDirection.DOWNSTREAM)
             await outbound.process_frame(
                 TTSAudioRawFrame(audio=b"\x02\x00" * 240, sample_rate=24000, num_channels=1),
                 FrameDirection.DOWNSTREAM,
             )
             await outbound.process_frame(TTSStoppedFrame(), FrameDirection.DOWNSTREAM)
+            await outbound.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+            track = RawAudioTrack(sample_rate=24000, auto_silence=True)
+            fut = track.add_audio_bytes(b"\x05\x00" * 480)
+            frame1 = await track.recv()
+            frame2 = await track.recv()
+            self.assertTrue(fut.done())
+            self.assertGreater(int(frame1.to_ndarray().sum()), 0)
+            self.assertGreater(int(frame2.to_ndarray().sum()), 0)
+
+            await inbound.cleanup()
+            await outbound.cleanup()
 
         asyncio.run(_run())
         self.assertEqual(inbound.audio_frames, 1)
         self.assertEqual(inbound.audio_bytes, 320)
         self.assertEqual(outbound.audio_frames, 1)
         self.assertEqual(outbound.audio_bytes, 480)
+        self.assertEqual(outbound.interruptions, 1)
 
     def test_ice_server_url_normalization_and_quoted_json_recovery(self) -> None:
         self.assertEqual(
